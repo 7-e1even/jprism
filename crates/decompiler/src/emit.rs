@@ -429,7 +429,7 @@ enum AnonSuperArg {
     Literal(Literal),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct AnonClassPlan {
     /// Superclass or single interface internal name to instantiate after `new `.
     super_type: String,
@@ -440,6 +440,9 @@ struct AnonClassPlan {
     field_captures: HashMap<String, (usize, bool)>,
     /// Arguments forwarded to `super(...)`.
     super_args: Vec<(AnonSuperArg, JType)>,
+    /// Optional structured instance-initializer IR when `<init>` has statements beyond
+    /// `super(...)` and synthetic captures (e.g. double-brace `new HashMap<>() {{ put(...); }}`).
+    init_ir: Option<MethodIr>,
 }
 
 #[derive(Debug, Clone)]
@@ -1377,17 +1380,26 @@ impl<'a, 'b> EmitContext<'a, 'b> {
         let name = sanitize_member_ident(&cp.get_str(f.name_index)?);
         let _ = write!(out, "{ty_str} {name}");
 
-        if let Some(cv_idx) = f.attributes.iter().find_map(|a| match *a {
-            Attribute::ConstantValue(i) => Some(i),
-            _ => None,
-        }) {
-            if let Some(lit) = self.format_cp_constant(cf, cv_idx, &ty) {
-                let _ = write!(out, " = {lit}");
+        // Per JVMS §4.7.2, the JVM only initializes `static` fields from `ConstantValue`;
+        // non-static `final` fields are always assigned inside `<init>`, so emitting `= lit`
+        // on an instance field would double-assign a `final` field in recompiled Java!
+        if f.access_flags.contains(FieldFlags::STATIC) {
+            if let Some(cv_idx) = f.attributes.iter().find_map(|a| match *a {
+                Attribute::ConstantValue(i) => Some(i),
+                _ => None,
+            }) {
+                if let Some(lit) = self.format_cp_constant(cf, cv_idx, &ty) {
+                    let _ = write!(out, " = {lit}");
+                }
+            } else if let Some(init_expr) = clinit_init {
+                let _ = write!(out, " = {init_expr}");
+            } else if in_interface {
+                // JLS §9.3: interface fields are implicitly `public static final` and MUST have an initializer!
+                let _ = write!(out, " = {}", ty.default_literal());
             }
         } else if let Some(init_expr) = clinit_init {
             let _ = write!(out, " = {init_expr}");
         } else if in_interface {
-            // JLS §9.3: interface fields are implicitly `public static final` and MUST have an initializer!
             let _ = write!(out, " = {}", ty.default_literal());
         }
 
@@ -5392,6 +5404,73 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
             let _ = self.ctx.emit_field(anon_cf, f, false, None, None, member_indent, &mut out);
         }
 
+        // Emit optional instance initializer `{ ... }` (e.g. double-brace `new HashMap<>() {{ put(...); }}`)
+        if let Some(ref init_ir) = plan.init_ir {
+            if let Some(root) = init_ir.root_region {
+                let mut init_param_overrides: HashMap<VarId, String> = HashMap::new();
+                for (pi, &pv) in init_ir.param_vars.iter().enumerate() {
+                    let Some(&arg_val) = args.get(pi) else {
+                        continue;
+                    };
+                    let is_this0 = plan
+                        .field_captures
+                        .values()
+                        .any(|&(idx, is_t0)| idx == pi && is_t0)
+                        || (pi == 0
+                            && self.is_this_value(arg_val)
+                            && matches!(&init_ir.var(pv).ty, JType::Object(c) if c == &self.ir.class_name));
+                    let expr = if is_this0 && self.is_this_value(arg_val) {
+                        format!("{outer_simple}.this")
+                    } else {
+                        let raw = self.emit_captured_expr(arg_val, 14);
+                        if raw
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
+                        {
+                            raw
+                        } else {
+                            format!("({raw})")
+                        }
+                    };
+                    init_param_overrides.insert(pv, expr);
+                }
+
+                // Rename any local/temp/catch var inside the initializer that collides with captured outer identifiers.
+                let mut captured_idents: HashSet<String> = HashSet::new();
+                for expr in field_overrides.values().chain(init_param_overrides.values()) {
+                    if expr
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                    {
+                        captured_idents.insert(expr.clone());
+                    }
+                }
+                for vd in &init_ir.vars {
+                    if matches!(vd.kind, VarKind::This | VarKind::Param)
+                        || init_param_overrides.contains_key(&vd.id)
+                    {
+                        continue;
+                    }
+                    if captured_idents.contains(vd.name.as_str()) {
+                        init_param_overrides
+                            .insert(vd.id, format!("a_{}_{}", vd.name, vd.id.0));
+                    }
+                }
+
+                push_indent(&mut out, member_indent);
+                out.push_str("{\n");
+                let mut emitter = MethodEmitter::new(self.ctx, init_ir, &anon_lambdas);
+                emitter.enclosing_simple = Some(outer_simple.clone());
+                emitter.field_overrides = field_overrides.clone();
+                emitter.param_overrides = init_param_overrides;
+                emitter.active_anons = next_active.clone();
+                emitter.in_scope_type_vars = self.in_scope_type_vars.clone();
+                emitter.emit_method_body(root, false, member_indent + 1, &mut out);
+                push_indent(&mut out, member_indent);
+                out.push_str("}\n");
+            }
+        }
+
         // Emit non-synthetic non-constructor methods (deduped by erased signature)
         let mut seen_sigs: HashSet<(String, Vec<JType>)> = HashSet::new();
         for m in &anon_cf.methods {
@@ -7123,11 +7202,16 @@ fn build_inlineable_anons(
         infer_types_with_index(&mut ir, index);
         run_sugar_and_dessa_with_index(&mut ir, index);
 
-        // Verify constructor has single basic block containing ONLY `SuperOrThisInit { is_super: true }`
-        // + synthetic `this$0`/`val$...` field captures!
+        // Parse constructor preamble (`SuperOrThisInit { is_super: true }` + synthetic
+        // `this$0`/`val$...` captures + JDK 22+ `Objects.requireNonNull(this$0)`).
+        // Any remaining statements/blocks after `super(...)` become an instance initializer `{ ... }`
+        // (supporting double-brace `new ArrayList<>() {{ add(...); }}` and similar patterns),
+        // provided the structured body is valid inside a Java instance initializer (no interior `return;`).
         let mut field_captures: HashMap<String, (usize, bool)> = HashMap::new();
         let mut super_args: Option<Vec<(AnonSuperArg, JType)>> = None;
         let mut clean = true;
+        let mut seen_init_stmt = false;
+        let mut preamble_indices: Vec<usize> = Vec::new();
 
         // Map `VarId` of each constructor param (slot index) -> 0-based param index
         let mut param_var_to_idx: HashMap<VarId, usize> = HashMap::new();
@@ -7151,18 +7235,15 @@ fn build_inlineable_anons(
             }
         };
 
-        let entry_bb = ir.block(ir.entry);
-        if !matches!(entry_bb.terminator, Terminator::Return(None)) {
-            continue;
-        }
-        for &sid in &entry_bb.stmts {
+        let entry_stmt_ids = ir.block(ir.entry).stmts.clone();
+        for (si, &sid) in entry_stmt_ids.iter().enumerate() {
             match &ir.stmt(sid).stmt {
                 Stmt::Nop => {}
                 Stmt::SuperOrThisInit {
                     is_super: true,
                     args,
                     arg_types,
-                } => {
+                } if !seen_init_stmt && super_args.is_none() => {
                     let mut parsed_args = Vec::with_capacity(args.len());
                     for (&a, ty) in args.iter().zip(arg_types.iter()) {
                         if let Some(pi) = value_to_param_idx(&ir, a) {
@@ -7174,62 +7255,266 @@ fn build_inlineable_anons(
                             break;
                         }
                     }
+                    if !clean {
+                        break;
+                    }
                     super_args = Some(parsed_args);
+                    preamble_indices.push(si);
+                }
+                Stmt::SuperOrThisInit { .. } => {
+                    clean = false;
+                    break;
                 }
                 Stmt::Eval(v)
-                    if matches!(
-                        &ir.val(*v).op,
-                        ValueOp::Invoke {
-                            kind: InvokeKind::Static,
-                            owner,
-                            name,
-                            args,
-                            ..
-                        } if owner == "java/util/Objects"
-                            && name == "requireNonNull"
-                            && args.len() == 1
-                            && value_to_param_idx(&ir, args[0]).is_some()
-                    ) =>
+                    if !seen_init_stmt
+                        && matches!(
+                            &ir.val(*v).op,
+                            ValueOp::Invoke {
+                                kind: InvokeKind::Static,
+                                owner,
+                                name,
+                                args,
+                                ..
+                            } if owner == "java/util/Objects"
+                                && name == "requireNonNull"
+                                && args.len() == 1
+                                && value_to_param_idx(&ir, args[0]).is_some()
+                        ) =>
                 {
                     // JDK 22+ synthetic `Objects.requireNonNull(this$0)` before `super(...)` in anon ctors
+                    preamble_indices.push(si);
                 }
                 Stmt::PutField {
                     name: fname,
                     owner,
                     value,
                     ..
-                } if owner == name && (is_synth_outer_this_field(fname) || fname.starts_with("val$")) => {
+                } if !seen_init_stmt
+                    && owner == name
+                    && (is_synth_outer_this_field(fname) || fname.starts_with("val$")) =>
+                {
                     if let Some(pi) = value_to_param_idx(&ir, *value) {
-                        field_captures.insert(fname.clone(), (pi, is_synth_outer_this_field(fname)));
+                        field_captures
+                            .insert(fname.clone(), (pi, is_synth_outer_this_field(fname)));
+                        preamble_indices.push(si);
                     } else {
                         clean = false;
                         break;
                     }
                 }
                 _ => {
-                    clean = false;
-                    break;
+                    // Any non-preamble statement before `super(...)` cannot be represented as `{ ... }`
+                    if super_args.is_none() {
+                        clean = false;
+                        break;
+                    }
+                    seen_init_stmt = true;
                 }
             }
         }
 
-        if clean {
-            if let Some(sargs) = super_args {
-                out.insert(
-                    name.clone(),
-                    AnonClassPlan {
-                        super_type,
-                        super_type_sig,
-                        ctor_param_count: cmd.params.len(),
-                        field_captures,
-                        super_args: sargs,
-                    },
-                );
-            }
+        if !clean {
+            continue;
         }
+        let Some(sargs) = super_args else {
+            continue;
+        };
+
+        let has_init_body =
+            seen_init_stmt || !matches!(ir.block(ir.entry).terminator, Terminator::Return(None));
+
+        let init_ir = if has_init_body {
+            // Strip constructor preamble (`super(...)`, synthetic captures, `requireNonNull`) so
+            // only the instance-initializer body remains.
+            for si in preamble_indices {
+                let sid = entry_stmt_ids[si];
+                ir.stmt_mut(sid).stmt = Stmt::Nop;
+            }
+            ir.is_constructor = false;
+            structure_cfg(&mut ir);
+            let Some(root) = ir.root_region else {
+                continue;
+            };
+            // Java instance initializers forbid `return;` statements (JLS §8.6), constructor
+            // calls, and assignments to captured outer parameters.
+            if region_emits_return(&ir, root, true)
+                || region_has_super_or_this_init(&ir, root)
+                || region_mutates_any_param(&ir, root)
+            {
+                continue;
+            }
+            Some(ir)
+        } else {
+            None
+        };
+
+        out.insert(
+            name.clone(),
+            AnonClassPlan {
+                super_type,
+                super_type_sig,
+                ctor_param_count: cmd.params.len(),
+                field_captures,
+                super_args: sargs,
+                init_ir,
+            },
+        );
     }
 
     out
+}
+
+/// True if `emit_region` would emit any explicit `return` statement inside `rid` (forbidden in `{ ... }` initializers).
+fn region_emits_return(ir: &MethodIr, rid: RegionId, is_tail_of_void: bool) -> bool {
+    match ir.region(rid) {
+        Region::Empty | Region::Block { .. } | Region::Break(_) | Region::Continue(_) | Region::Throw(_) => false,
+        Region::Return(Some(_)) => true,
+        Region::Return(None) => !is_tail_of_void,
+        Region::Seq(items) => items.iter().enumerate().any(|(i, &r)| {
+            let tail = is_tail_of_void && i + 1 == items.len();
+            region_emits_return(ir, r, tail)
+        }),
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            region_emits_return(ir, *then_region, is_tail_of_void)
+                || else_region.is_some_and(|e| region_emits_return(ir, e, is_tail_of_void))
+        }
+        Region::Synchronized { body, .. } => region_emits_return(ir, *body, is_tail_of_void),
+        Region::Loop { body, .. } | Region::LabeledBlock { body, .. } => {
+            region_emits_return(ir, *body, false)
+        }
+        Region::Switch { cases, .. } => cases
+            .iter()
+            .any(|c| region_emits_return(ir, c.body, false)),
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        }
+        | Region::TryWithResources {
+            try_body,
+            catches,
+            finally_body,
+            ..
+        } => {
+            region_emits_return(ir, *try_body, false)
+                || catches.iter().any(|c| region_emits_return(ir, c.body, false))
+                || finally_body.is_some_and(|f| region_emits_return(ir, f, false))
+        }
+    }
+}
+
+/// True if any statement inside `rid` is a `SuperOrThisInit`.
+fn region_has_super_or_this_init(ir: &MethodIr, rid: RegionId) -> bool {
+    match ir.region(rid) {
+        Region::Block { stmts } => stmts
+            .iter()
+            .any(|&sid| matches!(ir.stmt(sid).stmt, Stmt::SuperOrThisInit { .. })),
+        Region::Seq(items) => items
+            .iter()
+            .any(|&r| region_has_super_or_this_init(ir, r)),
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            region_has_super_or_this_init(ir, *then_region)
+                || else_region.is_some_and(|e| region_has_super_or_this_init(ir, e))
+        }
+        Region::Loop { body, .. }
+        | Region::Synchronized { body, .. }
+        | Region::LabeledBlock { body, .. } => region_has_super_or_this_init(ir, *body),
+        Region::Switch { cases, .. } => cases
+            .iter()
+            .any(|c| region_has_super_or_this_init(ir, c.body)),
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        }
+        | Region::TryWithResources {
+            try_body,
+            catches,
+            finally_body,
+            ..
+        } => {
+            region_has_super_or_this_init(ir, *try_body)
+                || catches
+                    .iter()
+                    .any(|c| region_has_super_or_this_init(ir, c.body))
+                || finally_body.is_some_and(|f| region_has_super_or_this_init(ir, f))
+        }
+        Region::Empty
+        | Region::Break(_)
+        | Region::Continue(_)
+        | Region::Return(_)
+        | Region::Throw(_) => false,
+    }
+}
+
+/// True if any statement inside `rid` assigns to a constructor parameter `VarId`.
+fn region_mutates_any_param(ir: &MethodIr, rid: RegionId) -> bool {
+    let stmt_mutates = |sid: StmtId| -> bool {
+        match ir.stmt(sid).stmt {
+            Stmt::AssignVar { var, .. }
+            | Stmt::CompoundAssign { var, .. }
+            | Stmt::IncDec { var, .. } => ir.param_vars.contains(&var),
+            _ => false,
+        }
+    };
+    match ir.region(rid) {
+        Region::Block { stmts } => stmts.iter().any(|&sid| stmt_mutates(sid)),
+        Region::Seq(items) => items.iter().any(|&r| region_mutates_any_param(ir, r)),
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            region_mutates_any_param(ir, *then_region)
+                || else_region.is_some_and(|e| region_mutates_any_param(ir, e))
+        }
+        Region::Loop { kind, body, .. } => {
+            let head_mut = match kind {
+                LoopKind::For { init, update, .. } => {
+                    init.is_some_and(stmt_mutates) || update.is_some_and(stmt_mutates)
+                }
+                LoopKind::ForEach { elem_var, .. } => ir.param_vars.contains(elem_var),
+                _ => false,
+            };
+            head_mut || region_mutates_any_param(ir, *body)
+        }
+        Region::Synchronized { body, .. } | Region::LabeledBlock { body, .. } => {
+            region_mutates_any_param(ir, *body)
+        }
+        Region::Switch { cases, .. } => cases
+            .iter()
+            .any(|c| region_mutates_any_param(ir, c.body)),
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        }
+        | Region::TryWithResources {
+            try_body,
+            catches,
+            finally_body,
+            ..
+        } => {
+            region_mutates_any_param(ir, *try_body)
+                || catches
+                    .iter()
+                    .any(|c| region_mutates_any_param(ir, c.body))
+                || finally_body.is_some_and(|f| region_mutates_any_param(ir, f))
+        }
+        Region::Empty
+        | Region::Break(_)
+        | Region::Continue(_)
+        | Region::Return(_)
+        | Region::Throw(_) => false,
+    }
 }
 
 /// Group a collection of parsed `ClassFile`s into `(top_level_class, nested_classes)` bundles.

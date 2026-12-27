@@ -864,3 +864,143 @@ public class Driver {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn nav_show_inlines_double_brace_anons_multi_target_and_bare_field_refs() {
+    let work = temp_dir("nav_ux_e2e");
+    let mut sources = sample_sources();
+    sources.push((
+        "com/demo/AccessConfig.java",
+        r#"
+package com.demo;
+
+import java.util.*;
+
+public class AccessConfig {
+    static final String[] COMMON = new String[]{"home/index", "home/ping"};
+    public static final List<String> ALLOWED_URIS = new ArrayList<String>() {{
+        for (String c : COMMON) {
+            add("/rest/html/" + c);
+            add("/rest/json/" + c);
+        }
+    }};
+    public static final Map<String, String> ROLES = Collections.unmodifiableMap(new HashMap<String, String>() {{
+        put("admin", "all");
+        put("guest", "read");
+    }});
+}
+"#,
+    ));
+
+    let jar = compile_to_jar(&work, &sources, "ux-demo.jar");
+    let idx_path = work.join("ux.jidx");
+    let (built, report) = build_index(&[jar], &BuildOptions::default()).unwrap();
+    assert_eq!(report.parse_errors.len(), 0);
+    built.save_to_file(&idx_path).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_jprism");
+
+    // 1. `Class#static` alias + inlined double-brace anonymous classes in `nav show`!
+    let show_clinit = Command::new(bin)
+        .args(["nav", "-i"])
+        .arg(&idx_path)
+        .args(["show", "com.demo.AccessConfig#static"])
+        .output()
+        .unwrap();
+    assert!(
+        show_clinit.status.success(),
+        "nav show #static failed: {}",
+        String::from_utf8_lossy(&show_clinit.stderr)
+    );
+    let clinit_out = String::from_utf8_lossy(&show_clinit.stdout);
+    assert!(
+        clinit_out.contains("/rest/html/") && clinit_out.contains("\"admin\""),
+        "expected inlined double-brace anonymous initializer contents in static block:\n{clinit_out}"
+    );
+    assert!(
+        !clinit_out.contains("new AccessConfig$1") && !clinit_out.contains("new AccessConfig$2"),
+        "expected AccessConfig$1/$2 to be inlined, not raw ctor calls:\n{clinit_out}"
+    );
+
+    // 2. All overloads shown by default for `SinkHelper#overload`, with overload count header
+    let show_ov = Command::new(bin)
+        .args(["nav", "-i"])
+        .arg(&idx_path)
+        .args(["show", "SinkHelper#overload"])
+        .output()
+        .unwrap();
+    assert!(show_ov.status.success());
+    let ov_out = String::from_utf8_lossy(&show_ov.stdout);
+    assert!(
+        ov_out.contains("(2 overloads)")
+            && ov_out.contains("overload(String")
+            && ov_out.contains("overload(int"),
+        "expected both overloads in single nav show:\n{ov_out}"
+    );
+
+    // 3. Copy-pasted signature with `-> ReturnType` narrows to one exact overload
+    let show_exact = Command::new(bin)
+        .args(["nav", "-i"])
+        .arg(&idx_path)
+        .args(["show", "SinkHelper#overload(String) -> String"])
+        .output()
+        .unwrap();
+    assert!(
+        show_exact.status.success(),
+        "nav show with -> ReturnType failed: {}",
+        String::from_utf8_lossy(&show_exact.stderr)
+    );
+    let exact_out = String::from_utf8_lossy(&show_exact.stdout);
+    assert!(exact_out.contains("overload(String"));
+    assert!(!exact_out.contains("overload(int"));
+
+    // 4. Multi-target `nav show` in `--json` mode returns an array of 2 objects
+    let show_multi = Command::new(bin)
+        .args(["nav", "-i"])
+        .arg(&idx_path)
+        .args(["--json", "show", "SinkHelper#readLast", "SinkHelper#touchBoth"])
+        .output()
+        .unwrap();
+    assert!(
+        show_multi.status.success(),
+        "multi-target nav show failed: {}",
+        String::from_utf8_lossy(&show_multi.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&show_multi.stdout).expect("valid JSON array");
+    assert_eq!(parsed.as_array().map(|a| a.len()), Some(2));
+
+    // 5. Bare field name in `nav refs` resolves uniquely!
+    let bare_refs = Command::new(bin)
+        .args(["nav", "-i"])
+        .arg(&idx_path)
+        .args(["refs", "lastCmd"])
+        .output()
+        .unwrap();
+    assert!(
+        bare_refs.status.success(),
+        "bare field nav refs failed: {}",
+        String::from_utf8_lossy(&bare_refs.stderr)
+    );
+    let refs_out = String::from_utf8_lossy(&bare_refs.stdout);
+    assert!(
+        refs_out.contains("com.demo.SinkHelper#lastCmd") && refs_out.contains("SinkHelper#runExec"),
+        "expected SinkHelper#lastCmd references:\n{refs_out}"
+    );
+
+    // 6. Unknown bare symbol in `nav refs` provides fuzzy `nav find` hint
+    let miss_refs = Command::new(bin)
+        .args(["nav", "-i"])
+        .arg(&idx_path)
+        .args(["refs", "runExec"])
+        .output()
+        .unwrap();
+    assert!(!miss_refs.status.success());
+    let miss_err = String::from_utf8_lossy(&miss_refs.stderr);
+    assert!(
+        miss_err.contains("jprism nav find") && miss_err.contains("runExec"),
+        "expected fuzzy hint for non-field symbol:\n{miss_err}"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+}

@@ -1867,6 +1867,91 @@ public class LongtailOracle {
     }
 }
 
+#[test]
+fn oracle_anonymous_double_brace_and_init_blocks() {
+    let src = r#"
+package demo.anoninit;
+
+import java.util.*;
+
+public class AnonInitOracle {
+    static final String[] ROUTES = new String[]{"home/index", "home/status"};
+
+    static final List<String> STATIC_URIS = new ArrayList<String>() {{
+        for (String r : ROUTES) {
+            add("/rest/html/" + r);
+            add("/rest/json/" + r);
+        }
+    }};
+
+    static final Map<String, String[]> STATIC_MAP = Collections.unmodifiableMap(new LinkedHashMap<String, String[]>() {{
+        put("os", new String[]{"overview"});
+        put("update", new String[]{"edit", "list"});
+    }});
+
+    private final String tag = "outer";
+    private final String dynTag;
+
+    AnonInitOracle(String dynTag) {
+        this.dynTag = dynTag;
+    }
+
+    List<String> captureInit(final String prefix, final boolean extra) {
+        return new ArrayList<String>() {{
+            add(AnonInitOracle.this.tag + ":" + AnonInitOracle.this.dynTag + ":" + prefix);
+            if (extra) {
+                add(prefix + ":extra");
+            }
+        }};
+    }
+
+    Runnable initAndOverride(final String label) {
+        return new Runnable() {
+            String built;
+            {
+                built = "[" + label + "]";
+            }
+            @Override
+            public void run() {
+                System.out.println("run=" + built);
+            }
+        };
+    }
+
+    public static void main(String[] args) {
+        System.out.println("uris=" + STATIC_URIS);
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String[]> e : STATIC_MAP.entrySet()) {
+            sb.append(e.getKey()).append("=").append(Arrays.toString(e.getValue())).append(";");
+        }
+        System.out.println("map=" + sb.toString());
+        AnonInitOracle o = new AnonInitOracle("dyn");
+        System.out.println("cap1=" + o.captureInit("p", true));
+        System.out.println("cap2=" + o.captureInit("q", false));
+        o.initAndOverride("ok").run();
+    }
+}
+"#;
+
+    for tc in available_toolchains() {
+        run_differential_oracle(
+            "anon_init_g",
+            &tc,
+            &["-g"],
+            &[("demo/anoninit/AnonInitOracle.java", src)],
+            "demo.anoninit.AnonInitOracle",
+        );
+        run_differential_oracle(
+            "anon_init_nog",
+            &tc,
+            &["-g:none"],
+            &[("demo/anoninit/AnonInitOracle.java", src)],
+            "demo.anoninit.AnonInitOracle",
+        );
+    }
+}
+
+
 
 
 

@@ -264,7 +264,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jprism-classfile"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "jprism-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "clap",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "jprism-container"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "hex",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "jprism-decompiler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jprism-classfile",
  "thiserror",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "jprism-dex"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jprism-classfile",
  "thiserror",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "jprism-index"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jprism-classfile",
  "jprism-container",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "jprism-serial"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "serde",

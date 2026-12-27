@@ -155,10 +155,11 @@ pub enum NavCmd {
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
     },
-    /// On-demand decompile a single class (`com.foo.Bar`) or single method (`com.foo.Bar#baz`) directly from the indexed JAR
+    /// On-demand decompile one or more classes (`com.foo.Bar`) or methods (`com.foo.Bar#baz` — shows all overloads, or `com.foo.Bar#baz(String)`) directly from the indexed archive
     Show {
-        /// Class (`com.foo.Bar`) or method (`com.foo.Bar#baz` / `com.foo.Bar#baz(String)`)
-        target: String,
+        /// One or more classes (`com.foo.Bar`) or methods (`com.foo.Bar#baz`, `com.foo.Bar#baz(String)`, `com.foo.Bar#static`)
+        #[arg(required = true)]
+        targets: Vec<String>,
     },
 }
 
@@ -360,7 +361,7 @@ pub fn cmd_nav(
             limit,
         } => cmd_nav_hierarchy(&index, &class, up, down, depth, limit, as_json),
         NavCmd::Refs { target, limit } => cmd_nav_refs(&index, &target, limit, as_json),
-        NavCmd::Show { target } => cmd_nav_show(&index, &target, as_json),
+        NavCmd::Show { targets } => cmd_nav_show(&index, &targets, as_json),
     }
 }
 
@@ -990,7 +991,11 @@ fn cmd_nav_refs(
                 return emit_ambiguous(trimmed, &cands, as_json);
             }
             ResolveFieldResult::NotFound => {
-                return Err(format!("field not found: '{trimmed}'").into());
+                let owner_hint = trimmed
+                    .rsplit_once('#')
+                    .map(|(o, _)| format!(" (tip: inspect fields with `jprism nav outline {o}`)"))
+                    .unwrap_or_default();
+                return Err(format!("field not found: '{trimmed}'{owner_hint}").into());
             }
         }
     } else {
@@ -1014,7 +1019,23 @@ fn cmd_nav_refs(
                     return emit_ambiguous(trimmed, &cands, as_json);
                 }
                 ResolveFieldResult::NotFound => {
-                    return Err(format!("class or field not found: '{trimmed}'").into());
+                    let fuzzy = query_find(index, trimmed, FindKind::All, false, 5);
+                    if fuzzy.hits.is_empty() {
+                        return Err(format!(
+                            "class or field not found: '{trimmed}' (tip: try `jprism nav find \"*{trimmed}*\"` for fuzzy symbol search)"
+                        )
+                        .into());
+                    }
+                    let suggestions: Vec<String> = fuzzy
+                        .hits
+                        .iter()
+                        .map(|h| format!("  [{}] {}", h.kind, h.symbol))
+                        .collect();
+                    return Err(format!(
+                        "class or field not found: '{trimmed}'\nclosest symbols (tip: try `jprism nav find \"*{trimmed}*\"`):\n{}",
+                        suggestions.join("\n")
+                    )
+                    .into());
                 }
             },
         }
@@ -1058,11 +1079,16 @@ fn cmd_nav_refs(
     Ok(())
 }
 
-fn cmd_nav_show(
+struct RenderedShow {
+    payload: ShowJson,
+    overload_count: usize,
+}
+
+fn decompile_one_show_target(
     index: &Index,
     target: &str,
     as_json: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Option<RenderedShow>, Box<dyn std::error::Error>> {
     let trimmed = target.trim();
 
     // Determine whether target is a class or a method (`Class#method` or `Class.method(params)`).
@@ -1075,7 +1101,8 @@ fn cmd_nav_show(
                         .into_iter()
                         .map(|m| format_method_display(index, m))
                         .collect();
-                    return emit_ambiguous(trimmed, &cands, as_json);
+                    emit_ambiguous(trimmed, &cands, as_json)?;
+                    return Ok(None);
                 }
                 ResolveMethodResult::NotFound => {
                     return Err(format!("method not found: '{trimmed}'").into());
@@ -1089,7 +1116,8 @@ fn cmd_nav_show(
                         .into_iter()
                         .map(|c| format_java_class(index.class_name(c)))
                         .collect();
-                    return emit_ambiguous(trimmed, &cands, as_json);
+                    emit_ambiguous(trimmed, &cands, as_json)?;
+                    return Ok(None);
                 }
                 ResolveClassResult::NotFound => match resolve_method(index, trimmed) {
                     ResolveMethodResult::Matched(ms) => (index.method(ms[0]).owner, ms),
@@ -1098,7 +1126,8 @@ fn cmd_nav_show(
                             .into_iter()
                             .map(|m| format_method_display(index, m))
                             .collect();
-                        return emit_ambiguous(trimmed, &cands, as_json);
+                        emit_ambiguous(trimmed, &cands, as_json)?;
+                        return Ok(None);
                     }
                     ResolveMethodResult::NotFound => {
                         return Err(format!("class or method not found: '{trimmed}'").into());
@@ -1159,22 +1188,17 @@ fn cmd_nav_show(
 
     if selected_methods.is_empty() {
         let code = decompile_class_with_inners(&main_cf, &inner_refs, &opts)?;
-        if as_json {
-            let payload = ShowJson {
+        Ok(Some(RenderedShow {
+            payload: ShowJson {
                 class_name: class_display,
                 source: src_name,
                 entry_path,
                 methods: Vec::new(),
                 code,
                 stub_methods: Vec::new(),
-            };
-            println!("{}", serde_json::to_string_pretty(&payload)?);
-            return Ok(());
-        }
-        if let Some(ref s) = src_name {
-            println!("// {class_display} (from {s})");
-        }
-        print!("{code}");
+            },
+            overload_count: 0,
+        }))
     } else {
         let pairs: Vec<(String, String)> = selected_methods
             .iter()
@@ -1190,25 +1214,71 @@ fn cmd_nav_show(
             .iter()
             .map(|&mid| format_method_display(index, mid))
             .collect();
-        if as_json {
-            let payload = ShowJson {
+        Ok(Some(RenderedShow {
+            payload: ShowJson {
                 class_name: class_display,
                 source: src_name,
                 entry_path,
                 methods: method_names,
                 code: res.source,
                 stub_methods: res.stub_methods,
-            };
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            },
+            overload_count: selected_methods.len(),
+        }))
+    }
+}
+
+fn cmd_nav_show(
+    index: &Index,
+    targets: &[String],
+    as_json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if targets.len() == 1 {
+        let Some(rendered) = decompile_one_show_target(index, &targets[0], as_json)? else {
+            return Ok(());
+        };
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&rendered.payload)?);
             return Ok(());
         }
-        let from_str = src_name
-            .as_deref()
-            .map(|s| format!(" (from {s})"))
-            .unwrap_or_default();
-        println!("// {class_display}{from_str}");
-        print!("{}", res.source);
+        print_rendered_show(&rendered);
+        return Ok(());
     }
 
+    let mut payloads = Vec::with_capacity(targets.len());
+    for (idx, target) in targets.iter().enumerate() {
+        let Some(rendered) = decompile_one_show_target(index, target, as_json)? else {
+            return Ok(());
+        };
+        if as_json {
+            payloads.push(rendered.payload);
+        } else {
+            if idx > 0 {
+                println!();
+            }
+            print_rendered_show(&rendered);
+        }
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&payloads)?);
+    }
     Ok(())
+}
+
+fn print_rendered_show(rendered: &RenderedShow) {
+    let from_str = rendered
+        .payload
+        .source
+        .as_deref()
+        .map(|s| format!(" (from {s})"))
+        .unwrap_or_default();
+    let overload_str = if rendered.overload_count > 1 {
+        format!(" ({} overloads)", rendered.overload_count)
+    } else {
+        String::new()
+    };
+    if !from_str.is_empty() || !rendered.payload.methods.is_empty() {
+        println!("// {}{from_str}{overload_str}", rendered.payload.class_name);
+    }
+    print!("{}", rendered.payload.code);
 }

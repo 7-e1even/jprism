@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "jprism",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "jprism",
   "icon": "assets/logo.svg",
   "description": "纯 Rust Java/Android 二进制工具链：.class/JAR/WAR/APK/DEX/JImage 反编译、字节码调用图导航（.jidx）与 Java 序列化无损 JSON 编解码。 / Pure-Rust Java & Android binary toolkit: decompiler, bytecode call-graph navigation (.jidx), DEX/JImage conversion, and Java ObjectStream codec.",

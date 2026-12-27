@@ -173,6 +173,38 @@ fn parse_method_param_types_both(desc: &str) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
+/// Extract the full-FQN and simple-name return type from a JVM method descriptor.
+fn parse_method_return_type_both(desc: &str) -> Option<(String, String)> {
+    let (_, mut cur) = desc.split_once(')')?;
+    let mut dims = 0usize;
+    while let Some(r) = cur.strip_prefix('[') {
+        dims += 1;
+        cur = r;
+    }
+    let (fqn, simple) = match cur.as_bytes().first().copied() {
+        Some(b'V') => ("void".to_owned(), "void".to_owned()),
+        Some(b'Z') => ("boolean".to_owned(), "boolean".to_owned()),
+        Some(b'B') => ("byte".to_owned(), "byte".to_owned()),
+        Some(b'C') => ("char".to_owned(), "char".to_owned()),
+        Some(b'S') => ("short".to_owned(), "short".to_owned()),
+        Some(b'I') => ("int".to_owned(), "int".to_owned()),
+        Some(b'J') => ("long".to_owned(), "long".to_owned()),
+        Some(b'F') => ("float".to_owned(), "float".to_owned()),
+        Some(b'D') => ("double".to_owned(), "double".to_owned()),
+        Some(b'L') => {
+            let semi = cur.find(';')?;
+            let internal = &cur[1..semi];
+            (
+                internal.replace('/', "."),
+                simple_class_name(internal).to_owned(),
+            )
+        }
+        _ => return None,
+    };
+    let suffix = "[]".repeat(dims);
+    Some((format!("{fqn}{suffix}"), format!("{simple}{suffix}")))
+}
+
 /// Fast iterative wildcard matcher supporting `*` and `?` (no regex / no ReDoS).
 pub fn glob_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
     let p: Vec<char> = if case_insensitive {
@@ -408,10 +440,13 @@ fn collect_matching_methods_on_class(
 ) {
     let simple_owner = simple_class_name(index.class_name(cid));
     let want_ctor = method_name == "new" || method_name == simple_owner;
+    let want_clinit = method_name == "static" || method_name == "clinit";
     for &mid in index.class_methods.slice(cid.0) {
         let m = index.method(mid);
         let mname = index.str(m.name);
-        let name_ok = mname == method_name || (want_ctor && mname == "<init>");
+        let name_ok = mname == method_name
+            || (want_ctor && mname == "<init>")
+            || (want_clinit && mname == "<clinit>");
         if name_ok && matches_param_spec(index.str(m.desc), param_spec) {
             out.push(mid);
         }
@@ -432,14 +467,28 @@ fn matches_param_spec(jvm_desc: &str, spec: Option<&str>) -> bool {
             return true;
         }
     }
-    // Human-readable Java parameter list match, e.g. `(String, int)` or `()`
-    let inner = spec
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .map(str::trim);
-    let Some(inner) = inner else {
+    // Human-readable Java parameter list match, e.g. `(String, int)`, `()`,
+    // or copy-pasted from `nav callers`/`refs` output: `(String, int) -> boolean`.
+    let Some(rest) = spec.strip_prefix('(') else {
         return false;
     };
+    let Some((inner_raw, after_paren)) = rest.split_once(')') else {
+        return false;
+    };
+    let after_paren = after_paren.trim();
+    if !after_paren.is_empty() {
+        let Some(want_ret) = after_paren.strip_prefix("->").map(str::trim) else {
+            return false;
+        };
+        let Some((ret_fqn, ret_simple)) = parse_method_return_type_both(jvm_desc) else {
+            return false;
+        };
+        let want_ret_norm = want_ret.replace(' ', "");
+        if want_ret_norm != ret_fqn && want_ret_norm != ret_simple {
+            return false;
+        }
+    }
+    let inner = inner_raw.trim();
     let Some(actual_params) = parse_method_param_types_both(jvm_desc) else {
         return false;
     };
@@ -463,35 +512,69 @@ fn matches_param_spec(jvm_desc: &str, spec: Option<&str>) -> bool {
     true
 }
 
-/// Resolve a field query (`com.foo.Bar#field`, `com.foo.Bar.field`, `Bar#field`).
+/// Resolve a field query (`com.foo.Bar#field`, `com.foo.Bar.field`, `Bar#field`, or bare `field`).
 pub fn resolve_field(index: &Index, raw: &str) -> ResolveFieldResult {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ResolveFieldResult::NotFound;
+    }
     let split = trimmed
         .rsplit_once('#')
         .or_else(|| trimmed.rsplit_once('.'));
-    let Some((owner_str, field_name)) = split else {
-        return ResolveFieldResult::NotFound;
-    };
-    let owner_str = owner_str.trim();
-    let field_name = field_name.trim();
-    if owner_str.is_empty() || field_name.is_empty() {
-        return ResolveFieldResult::NotFound;
-    }
 
-    let owners = match resolve_class(index, owner_str) {
-        ResolveClassResult::Unique(c) => vec![c],
-        ResolveClassResult::Ambiguous(list) => list,
-        ResolveClassResult::NotFound => return ResolveFieldResult::NotFound,
-    };
+    let matches: Vec<FieldId> = if let Some((owner_str, field_name)) = split {
+        let owner_str = owner_str.trim();
+        let field_name = field_name.trim();
+        if owner_str.is_empty() || field_name.is_empty() {
+            return ResolveFieldResult::NotFound;
+        }
 
-    let mut matches = Vec::new();
-    for cid in owners {
-        for &fid in index.class_fields.slice(cid.0) {
-            if index.field_name(fid) == field_name {
-                matches.push(fid);
+        let owners = match resolve_class(index, owner_str) {
+            ResolveClassResult::Unique(c) => vec![c],
+            ResolveClassResult::Ambiguous(list) => list,
+            ResolveClassResult::NotFound => return ResolveFieldResult::NotFound,
+        };
+
+        let mut found = Vec::new();
+        for &cid in &owners {
+            for &fid in index.class_fields.slice(cid.0) {
+                if index.field_name(fid) == field_name {
+                    found.push(fid);
+                }
             }
         }
-    }
+        // Walk superclass chain for inherited fields when owner class is unique.
+        if found.is_empty() && owners.len() == 1 {
+            let mut cur = index.class(owners[0]).super_class;
+            let mut hops = 0usize;
+            while cur.is_valid() && hops < 64 {
+                for &fid in index.class_fields.slice(cur.0) {
+                    if index.field_name(fid) == field_name {
+                        found.push(fid);
+                    }
+                }
+                if !found.is_empty() {
+                    break;
+                }
+                cur = index.class(cur).super_class;
+                hops += 1;
+            }
+        }
+        found
+    } else {
+        // Bare unqualified field name: exact match first, then case-insensitive fallback.
+        let mut exact = Vec::new();
+        let mut ci = Vec::new();
+        for (idx, f) in index.fields.iter().enumerate() {
+            let fname = index.str(f.name);
+            if fname == trimmed {
+                exact.push(FieldId(idx as u32));
+            } else if fname.eq_ignore_ascii_case(trimmed) {
+                ci.push(FieldId(idx as u32));
+            }
+        }
+        if !exact.is_empty() { exact } else { ci }
+    };
 
     match matches.len() {
         0 => ResolveFieldResult::NotFound,
@@ -528,6 +611,18 @@ mod tests {
         assert!(!matches_param_spec(
             "(Ljava/lang/String;I)V",
             Some("(int, String)")
+        ));
+        assert!(matches_param_spec(
+            "(Ljava/lang/String;I)Ljava/lang/String;",
+            Some("(String, int) -> String")
+        ));
+        assert!(matches_param_spec(
+            "(Ljava/lang/String;[B)Ljava/lang/String;",
+            Some("(String, byte[]) -> java.lang.String")
+        ));
+        assert!(!matches_param_spec(
+            "(Ljava/lang/String;I)Ljava/lang/String;",
+            Some("(String, int) -> void")
         ));
     }
 }

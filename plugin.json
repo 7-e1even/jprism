@@ -1,7 +1,7 @@
 {
   "name": "jprism",
   "displayName": "jprism",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pure-Rust Java & Android binary toolkit: bytecode call-graph navigation (.jidx), on-demand decompilation, DEX/JImage conversion, and Java ObjectStream JSON codec.",
   "logo": "assets/logo.svg",
   "author": {
