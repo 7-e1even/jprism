@@ -1,8 +1,14 @@
-# jprism
-
-[中文文档](README_CN.md)
-
-A portable, pure-Rust Java & Android binary toolkit — zero external JDK, ANTLR, or `dex2jar` runtime dependencies.
+<div align="center">
+  <img src="assets/logo.svg" alt="jprism logo" width="128" height="128" />
+  <h1>jprism</h1>
+  <p><strong>A portable, pure-Rust Java &amp; Android binary toolkit</strong> — zero external JDK, ANTLR, or <code>dex2jar</code> runtime dependencies.</p>
+  <p>
+    <a href="https://github.com/7-e1even/jprism/actions/workflows/ci.yml"><img src="https://github.com/7-e1even/jprism/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/7-e1even/jprism/releases"><img src="https://img.shields.io/github/v/release/7-e1even/jprism" alt="Release" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+  </p>
+  <p>English | <a href="README_CN.md">中文文档</a></p>
+</div>
 
 Built around an **Arena + `u32` handle** (index-based IR) and closed `enum`/`match` flat architecture (no `Rc<RefCell<...>>`, `Arc<Mutex<...>>`, or `dyn` object graphs), `jprism` combines bytecode parsing, archive streaming, high-fidelity decompilation, Android DEX conversion, Java serialization transcoding, and compact bytecode call-graph navigation in a single native binary.
 

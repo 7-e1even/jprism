@@ -1,8 +1,14 @@
-# jprism
-
-[English](README.md)
-
-纯 Rust 实现的便携 Java / Android 二进制工具链——无外部 JDK / ANTLR / `dex2jar` 运行时依赖。
+<div align="center">
+  <img src="assets/logo.svg" alt="jprism logo" width="128" height="128" />
+  <h1>jprism</h1>
+  <p><strong>纯 Rust 实现的便携 Java / Android 二进制工具链</strong> —— 无外部 JDK / ANTLR / <code>dex2jar</code> 运行时依赖。</p>
+  <p>
+    <a href="https://github.com/7-e1even/jprism/actions/workflows/ci.yml"><img src="https://github.com/7-e1even/jprism/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/7-e1even/jprism/releases"><img src="https://img.shields.io/github/v/release/7-e1even/jprism" alt="Release" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+  </p>
+  <p><a href="README.md">English</a> | 中文文档</p>
+</div>
 
 采用 **Arena + `u32` 句柄**（Index-based IR）与封闭 `enum`/`match` 扁平架构（零 `Rc<RefCell<...>>` / `Arc<Mutex<...>>` / `dyn` 对象图），在单个原生二进制中整合了字节码解析、归档流式遍历、高保真反编译、Android DEX 转换、Java 序列化编解码以及紧凑型字节码调用图索引与导航。
 
