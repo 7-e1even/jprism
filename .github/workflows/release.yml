@@ -19,37 +19,39 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          - label: apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            native_target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
-            native: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            native: false
-          - target: x86_64-unknown-linux-musl
+          - label: x86_64-unknown-linux-musl
+            targets: x86_64-unknown-linux-musl
+            native_target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             archive: tar.gz
-            native: true
             musl: true
-          - target: aarch64-unknown-linux-musl
+          - label: aarch64-unknown-linux-musl
+            targets: aarch64-unknown-linux-musl
+            native_target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             archive: tar.gz
-            native: true
             musl: true
-          - target: x86_64-pc-windows-msvc
+          - label: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
+            native_target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
-            native: true
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install musl tools (Linux)
         if: matrix.musl == true
@@ -58,28 +60,36 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.label }}
 
-      - name: Build release binary
+      - name: Build release binaries
         shell: bash
-        run: cargo build --release --locked -p jprism-cli --target ${{ matrix.target }}
+        run: |
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for target in "${TARGETS[@]}"; do
+            echo "::group::cargo build --release --locked --target ${target}"
+            cargo build --release --locked -p jprism-cli --target "${target}"
+            echo "::endgroup::"
+          done
 
       - name: Smoke test native binary
-        if: matrix.native == true
         shell: bash
         run: |
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            "./target/${{ matrix.target }}/release/jprism.exe" --version
-            "./target/${{ matrix.target }}/release/jprism.exe" --help >/dev/null
+            "./target/${{ matrix.native_target }}/release/jprism.exe" --version
+            "./target/${{ matrix.native_target }}/release/jprism.exe" --help >/dev/null
           else
-            file "./target/${{ matrix.target }}/release/jprism" || true
-            "./target/${{ matrix.target }}/release/jprism" --version
-            "./target/${{ matrix.target }}/release/jprism" --help >/dev/null
+            IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+            for target in "${TARGETS[@]}"; do
+              file "./target/${target}/release/jprism" || true
+            done
+            "./target/${{ matrix.native_target }}/release/jprism" --version
+            "./target/${{ matrix.native_target }}/release/jprism" --help >/dev/null
           fi
 
       - name: Package tar.gz
@@ -87,19 +97,22 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          tar -czf "dist/jprism-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" jprism
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for target in "${TARGETS[@]}"; do
+            tar -czf "dist/jprism-${target}.tar.gz" -C "target/${target}/release" jprism
+          done
 
       - name: Package zip
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Compress-Archive -Path "target\${{ matrix.target }}\release\jprism.exe" -DestinationPath "dist\jprism-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target\${{ matrix.native_target }}\release\jprism.exe" -DestinationPath "dist\jprism-${{ matrix.native_target }}.zip"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: jprism-${{ matrix.target }}
+          name: jprism-${{ matrix.label }}
           path: dist/*
 
   publish:
@@ -108,6 +121,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
