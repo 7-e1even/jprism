@@ -23,9 +23,9 @@ download() {
     url="$1"
     dest="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 "$url" -o "$dest"
+        curl -fsSL --connect-timeout 15 --retry 3 "$url" -o "$dest"
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$dest" "$url"
+        wget -q --timeout=15 -O "$dest" "$url"
     else
         err "either 'curl' or 'wget' is required"
     fi
@@ -76,6 +76,59 @@ detect_target() {
     esac
 }
 
+add_to_path_file() {
+    rc_file="$1"
+    line="$2"
+    rel_match="${3:-$INSTALL_DIR}"
+    if [ -f "$rc_file" ] && { grep -Fq "$INSTALL_DIR" "$rc_file" 2>/dev/null || grep -Fq "$rel_match" "$rc_file" 2>/dev/null; }; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$rc_file")"
+    {
+        printf '\n# Added by jprism installer\n'
+        printf '%s\n' "$line"
+    } >> "$rc_file"
+    log "Added '${INSTALL_DIR}' to ${rc_file}"
+}
+
+ensure_path_profile() {
+    if [ "${JPRISM_NO_MODIFY_PATH:-0}" = "1" ]; then
+        return 1
+    fi
+    case "$INSTALL_DIR" in
+        "$HOME"/*) rel_dir="\$HOME/${INSTALL_DIR#"$HOME"/}" ;;
+        *) rel_dir="$INSTALL_DIR" ;;
+    esac
+    export_line="export PATH=\"${rel_dir}:\$PATH\""
+    shell_name="$(basename "${SHELL:-}")"
+    case "$shell_name" in
+        zsh)
+            add_to_path_file "$HOME/.zshrc" "$export_line" "$rel_dir"
+            if [ -f "$HOME/.zprofile" ] || [ "$(uname -s)" = "Darwin" ]; then
+                add_to_path_file "$HOME/.zprofile" "$export_line" "$rel_dir"
+            fi
+            return 0
+            ;;
+        bash)
+            add_to_path_file "$HOME/.bashrc" "$export_line" "$rel_dir"
+            if [ -f "$HOME/.bash_profile" ]; then
+                add_to_path_file "$HOME/.bash_profile" "$export_line" "$rel_dir"
+            else
+                add_to_path_file "$HOME/.profile" "$export_line" "$rel_dir"
+            fi
+            return 0
+            ;;
+        fish)
+            add_to_path_file "$HOME/.config/fish/conf.d/jprism.fish" "fish_add_path \"${INSTALL_DIR}\"" "$rel_dir"
+            return 0
+            ;;
+        *)
+            add_to_path_file "$HOME/.profile" "$export_line" "$rel_dir"
+            return 0
+            ;;
+    esac
+}
+
 main() {
     need_cmd tar
     need_cmd awk
@@ -120,8 +173,12 @@ main() {
         *":${INSTALL_DIR}:"*) ;;
         *)
             log ""
-            log "Note: '${INSTALL_DIR}' is not in your PATH. Add it to your shell profile:"
-            log "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+            if ensure_path_profile; then
+                log "Restart your terminal (or run: export PATH=\"${INSTALL_DIR}:\$PATH\") to use '${BIN_NAME}'."
+            else
+                log "Note: '${INSTALL_DIR}' is not in your PATH. Add it to your shell profile:"
+                log "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+            fi
             ;;
     esac
 }
