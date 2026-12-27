@@ -1,0 +1,19 @@
+{
+  "name": "jprism",
+  "version": "0.1.0",
+  "description": "Pure-Rust Java & Android binary toolkit: decompiler, bytecode call-graph navigator (.jidx), DEX/JImage converter, and Java ObjectStream codec.",
+  "author": {
+    "name": "7-e1even",
+    "url": "https://github.com/7-e1even"
+  },
+  "homepage": "https://github.com/7-e1even/jprism",
+  "repository": "https://github.com/7-e1even/jprism",
+  "license": "MIT",
+  "skills": "./skills",
+  "interface": {
+    "displayName": "jprism",
+    "shortDescription": "Java & Android bytecode decompiler and call-graph navigator",
+    "logo": "assets/logo.svg",
+    "brandColor": "#EC5A0E"
+  }
+}

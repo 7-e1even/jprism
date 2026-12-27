@@ -53,6 +53,25 @@ curl -fsSL https://github.com/7-e1even/jprism/releases/latest/download/install.s
 
 也可以直接前往 [GitHub Releases](https://github.com/7-e1even/jprism/releases) 手动下载对应平台的压缩包。
 
+### AI Agent 插件与 Skill
+
+仓库内置了多平台 Agent 插件清单与 `skills/jprism/SKILL.md`，让 AI 编程 / 安全审计 Agent 默认采用低 Token 的「先建 `.jidx` 索引、再导航调用链、最后按需单方法反编译」工作流：
+
+- **Reina**：可直接在 Reina 内置插件市场（**开发工具**分类）搜索安装 **jprism**（详情页自带一键安装与更新按钮），或命令行安装：
+  ```bash
+  reina plugin install 7-e1even/jprism
+  ```
+- **通用 Agent Skills**（支持 Claude Code、Codex、Cursor、OpenCode、Antigravity、Windsurf 等）：
+  ```bash
+  npx skills add 7-e1even/jprism
+  ```
+- **Claude Code 插件市场**：
+  ```text
+  /plugin marketplace add 7-e1even/jprism
+  /plugin install jprism@jprism
+  ```
+- **Codex / Antigravity**：仓库同时内置原生 `.codex-plugin/plugin.json` 与根目录 `plugin.json`。
+
 ### 从源码编译
 
 需要 Rust 1.80+（2021 edition）。

@@ -53,6 +53,25 @@ curl -fsSL https://github.com/7-e1even/jprism/releases/latest/download/install.s
 
 Prebuilt archives and `checksums.txt` are also available directly on the [GitHub Releases](https://github.com/7-e1even/jprism/releases) page.
 
+### AI Agent Plugin & Skill
+
+`jprism` ships ready-to-use plugin manifests and an Agent Skill (`skills/jprism/SKILL.md`) so AI coding and security agents automatically use the index-first (`jprism index` + `jprism nav`) workflow:
+
+- **Reina**: Install **jprism** directly from Reina's built-in Plugins catalog (**Developer tools**), or via CLI:
+  ```bash
+  reina plugin install 7-e1even/jprism
+  ```
+- **Universal Agent Skills** (Claude Code, Codex, Cursor, OpenCode, Antigravity, Windsurf, etc.):
+  ```bash
+  npx skills add 7-e1even/jprism
+  ```
+- **Claude Code Plugin Marketplace**:
+  ```text
+  /plugin marketplace add 7-e1even/jprism
+  /plugin install jprism@jprism
+  ```
+- **Codex & Antigravity**: Native `.codex-plugin/plugin.json` and root `plugin.json` manifests are included in the repository.
+
 ### Build from Source
 
 Requires Rust 1.80+ (2021 edition).

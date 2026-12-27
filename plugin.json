@@ -1,0 +1,17 @@
+{
+  "name": "jprism",
+  "displayName": "jprism",
+  "version": "0.1.0",
+  "description": "Pure-Rust Java & Android binary toolkit: bytecode call-graph navigation (.jidx), on-demand decompilation, DEX/JImage conversion, and Java ObjectStream JSON codec.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "7-e1even",
+    "url": "https://github.com/7-e1even"
+  },
+  "repository": "https://github.com/7-e1even/jprism",
+  "suggestedPrompts": [
+    "Index this JAR/WAR with jprism and trace call paths to Runtime.exec",
+    "Convert and inspect this Android APK with jprism dex2jar and nav",
+    "Decode this Java ObjectStream Base64 payload with jprism serial tojson"
+  ]
+}
