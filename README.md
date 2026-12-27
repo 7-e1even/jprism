@@ -1,0 +1,131 @@
+# jprism
+
+[中文文档](README_CN.md)
+
+A portable, pure-Rust Java & Android binary toolkit — zero external JDK, ANTLR, or `dex2jar` runtime dependencies.
+
+Built around an **Arena + `u32` handle** (index-based IR) and closed `enum`/`match` flat architecture (no `Rc<RefCell<...>>`, `Arc<Mutex<...>>`, or `dyn` object graphs), `jprism` combines bytecode parsing, archive streaming, high-fidelity decompilation, Android DEX conversion, Java serialization transcoding, and compact bytecode call-graph navigation in a single native binary.
+
+## Architecture & Crates
+
+`jprism` focuses strictly on **JVM / Android binary parsing, decompilation, format conversion, serialization codecs, and structural bytecode indexing** — intentionally decoupled from full-text search so it pairs orthogonally with tools like `rg`:
+
+| Crate | Path | Responsibility |
+| --- | --- | --- |
+| **`jprism-container`** | `crates/container` | Magic-byte auto-detection and streaming walker for `.class`, `.jar`, `.war`, `.ear`, `.aar`, `.jmod`, `.jimage` (JDK 9–27 `lib/modules` with `zip` and `compact-cp` decompression), `.dex`, `.apk`, `.aab`, `.apks`, `.xapk`, `.apkm`, and `.zip`. Supports bounded nested archive recursion, JEP 238 Multi-Release JARs (`--target-release`), and case-insensitive filesystem collision isolation (`__caseN/`). |
+| **`jprism-classfile`** | `crates/classfile` | Zero-copy `&[u8]` JVM `.class` parser (Java 1.1–27, major versions 45–71), MUTF-8 decoding, full JVMS attributes (`StackMapTable`, `MethodParameters`, parameter/type annotations, JPMS `Module*`, `Record`, `PermittedSubclasses`, `NestHost`/`NestMembers`), `classinfo` summaries, and bytecode instruction iterator. |
+| **`jprism-serial`** | `crates/serial` | Byte-faithful Java `ObjectStream` serialization decoder, re-encoder, and lossless JSON converter (`tojson` / `fromjson`). |
+| **`jprism-decompiler`** | `crates/decompiler` | Flat Arena SSA IR, Stack-to-SSA lifting (`StackMapTable`-guided typing, legacy `jsr`/`ret` bottom-up subroutine inlining, dead-Phi elimination, slot-category isolation), generic `Signature` parsing, cross-class `ClassIndex` + offline JDK hierarchy/overload resolution, syntax sugar restoration (`for-each`, enum/`String` `switch`, `try-with-resources`, `finally`, `synchronized`, lambdas, method references, anonymous/inner classes, JDK 21–27 `record`/`sealed`/`SwitchBootstraps`), structured CFG recovery with irreducible state-machine fallback, JPMS `module-info.java`, per-method fail-closed stubs, and lock-free `std::thread::scope` parallel decompilation. |
+| **`jprism-dex`** | `crates/dex` | Pure-Rust Android DEX 035–041 parser, complete Dalvik instruction decoder (`0x00..=0xFF`, including `invoke-custom` and `invoke-polymorphic`), JVM-category-partitioned Dalvik-to-JVM bytecode lowerer, and deterministic `.jar` exporter (`.dex`, multi-DEX `.apk`, `.aab`, `.apks`, `.xapk`, `.apkm`). |
+| **`jprism-index`** | `crates/index` | Compact binary structural navigation & call-graph index (`.jidx`) using flat CSR adjacency arrays: symbol lookup, bytecode class outlines, polymorphic-aware `callers` / `callees` (`rta` / `cha` / `strict`), shortest call-path search, type hierarchy traversal, annotation/field/class reference queries, and on-demand single-class or single-method decompilation directly from indexed archives. |
+| **`jprism-cli`** | `crates/cli` | Unified `jprism` command-line binary. |
+
+## Installation
+
+Requires Rust 1.80+ (2021 edition). No JDK is needed at runtime.
+
+```bash
+git clone https://github.com/7-e1even/jprism.git
+cd jprism
+cargo install --path crates/cli
+```
+
+Or build a standalone release binary:
+
+```bash
+cargo build --release
+./target/release/jprism --help
+```
+
+## CLI Usage
+
+### Inspect `.class` & Archives
+
+```bash
+# Print structure of a single .class file
+jprism classinfo Foo.class [--json]
+
+# Read-only inventory of JAR / WAR / EAR / JMOD / JImage / DEX / APK / directory
+jprism inspect app.jar [--json] [--no-nested] [--target-release 21] [--module java.base]
+```
+
+### Decompile
+
+```bash
+# Decompile a single .class, archive, APK/DEX, or directory of JARs
+jprism decompile app.jar -o out/ [--structured] [--target-release 21] [-j 8] [--fail-fast]
+
+# Merge multiple JARs/directories into one output tree with a shared cross-JAR type index
+jprism decompile lib/ --merge -o out_merged/
+
+# Decompile a JDK 9+ JImage module directly
+jprism decompile "$JAVA_HOME/lib/modules" --module java.base --structured -o out_jbase/
+```
+
+### Convert JImage & Android DEX / APK to Deterministic `.jar`
+
+```bash
+jprism jimage2jar "$JAVA_HOME/lib/modules" --module java.base -o java.base.jar
+jprism dex2jar app.apk -o app.jar [--strict]
+```
+
+### Bytecode Navigation & Call-Graph Index (`.jidx`)
+
+Build a compact binary `.jidx` index once, then query call graphs, shortest paths, class hierarchies, references, and decompile individual methods on demand without unpacking every JAR to disk:
+
+```bash
+# Build a .jidx index from JARs, directories, JImage, or APK/DEX
+jprism index app.jar libs/ -o app.jidx [-j 8] [--json]
+
+# Inspect index summary & symbol search
+jprism nav -i app.jidx stats
+jprism nav -i app.jidx find "*Controller" --defined-only
+jprism nav -i app.jidx find "@RequestMapping"
+
+# Compact pure-bytecode class outline
+jprism nav -i app.jidx outline com.example.AuthFilter
+
+# Polymorphic-aware call graph (rta | cha | strict) & shortest source-to-sink paths
+jprism nav -i app.jidx callers "java.lang.Runtime#exec" --mode rta --depth 2
+jprism nav -i app.jidx callees "com.example.ApiController#handle" --depth 2
+jprism nav -i app.jidx path --from "com.example.ApiController#handle" --to "java.lang.Runtime#exec" --max-depth 8
+
+# Type hierarchy & cross-references (classes, fields, annotations)
+jprism nav -i app.jidx hierarchy javax.servlet.http.HttpServlet --down
+jprism nav -i app.jidx refs "@RequestMapping"
+jprism nav -i app.jidx refs "com.example.Config#secretKey"
+
+# On-demand decompilation of a single class or single method directly from the indexed archive
+jprism nav -i app.jidx show "com.example.AuthFilter"
+jprism nav -i app.jidx show "com.example.AuthFilter#doFilter"
+```
+
+> Tip: Set `export JPRISM_INDEX=app.jidx` to omit `-i app.jidx` on every `jprism nav` invocation. All `nav` commands also support `--json` for scripting and AI-agent workflows.
+
+### Java Serialization (`ObjectStream`)
+
+```bash
+# Decode Java serialized bytes (file, stdin `-`, --hex, or --base64) into byte-faithful JSON
+jprism serial tojson payload.bin [--hex | --base64]
+
+# Re-encode JSON back to exact Java serialized bytes
+jprism serial fromjson payload.json [-o out.bin | --base64]
+```
+
+## Testing & Verification
+
+Running the integration oracle suite requires a local JDK (`javac` + `java`). Optional JDK 21+ / JImage tests automatically activate when a modern JDK is found via `JPRISM_MODERN_JDK_HOME`, `JAVA_HOME`, or standard OS JVM directories.
+
+```bash
+cargo test --workspace
+```
+
+The test suite includes:
+- **Differential Decompiler Oracle** (`crates/cli/tests/decompile_oracle.rs`): runs `javac → jprism decompile → javac → java -Xverify:all` with byte-for-byte stdout comparison (with both `-g` and `-g:none`), covering IEEE-754 NaN, complex CFG/loops, exceptions/`finally`/`try-with-resources`/`synchronized`, enums/inner classes/lambdas, JDK 21+ `record`/`sealed`/`SwitchBootstraps`, wide instructions, and annotations.
+- **JImage / MR-JAR / Case-Fold / `jsr`/`ret` / DEX Oracle** (`crates/cli/tests/jimage_mrjar_dex_oracle.rs`): covers JEP 238 Multi-Release JARs, `--structured` + `manifest.json`, `__caseN/` case-fold collision isolation, legacy `jsr`/`ret` subroutine inlining and recompilation, deterministic `jimage2jar` & JImage decompilation, and optional external DEX/APK fixtures via `JPRISM_DEX_FIXTURE_DIR`.
+- **Bytecode Index & Navigation Oracle** (`crates/cli/tests/index_nav_oracle.rs`): covers `.jidx` serialization roundtrip, RTA/CHA/strict polymorphic dispatch, lambda/method-reference edges, shortest call-path search, hierarchy/refs, and on-demand single-method decompilation.
+- **ClassFile & ObjectStream Oracle** (`crates/cli/tests/jdk_oracle.rs`): covers `.class` parsing (including modern `Record`/`PermittedSubclasses`), nested WAR traversal, and byte-exact `ObjectStream` roundtrip & mutation.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

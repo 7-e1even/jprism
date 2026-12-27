@@ -1,0 +1,13 @@
+[package]
+name = "jprism-serial"
+description = "Byte-faithful Java ObjectStream serialization decoder, encoder, and JSON converter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true

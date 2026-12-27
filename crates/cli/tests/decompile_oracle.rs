@@ -1,0 +1,1599 @@
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use jprism_classfile::ClassFile;
+use jprism_decompiler::{decompile_bundle, DecompileOptions};
+
+struct JdkToolchain {
+    name: &'static str,
+    javac: PathBuf,
+    java: PathBuf,
+    is_modern: bool,
+}
+
+fn available_toolchains() -> Vec<JdkToolchain> {
+    let mut out = Vec::new();
+    let default_javac = PathBuf::from(format!("javac{}", std::env::consts::EXE_SUFFIX));
+    let default_java = PathBuf::from(format!("java{}", std::env::consts::EXE_SUFFIX));
+    let mut default_major = None;
+    if let Some(major) = common::detect_javac_major(&default_javac) {
+        default_major = Some(major);
+        out.push(JdkToolchain {
+            name: "default-jdk",
+            javac: default_javac,
+            java: default_java,
+            is_modern: major >= 21,
+        });
+    }
+    // Also discover a separate modern JDK (21+) if installed (e.g. when PATH defaults to JDK 8).
+    if let Some(home) = common::find_modern_jdk_home(21) {
+        let bin = home.join("bin");
+        let javac = common::bin_exe(&bin, "javac");
+        let java = common::bin_exe(&bin, "java");
+        let modern_major = common::detect_javac_major(&javac);
+        if modern_major != default_major {
+            out.push(JdkToolchain {
+                name: "modern-jdk",
+                javac,
+                java,
+                is_modern: true,
+            });
+        }
+    }
+    assert!(
+        !out.is_empty(),
+        "at least one JDK toolchain (javac + java) is required for differential oracle tests"
+    );
+    out
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "jprism_decomp_oracle_{}_{}_{}",
+        tag,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            collect_files_with_ext(&p, ext, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            out.push(p);
+        }
+    }
+}
+
+/// Core Differential Oracle harness:
+/// 1. `javac` compiles original Java source(s)
+/// 2. `java -Xverify:all` runs `main_class` and captures exact stdout bytes
+/// 3. `jprism-decompiler` decompiles all compiled `.class` files into Java source(s)
+/// 4. `javac` recompiles the decompiled Java source(s)
+/// 5. `java -Xverify:all` runs the recompiled `main_class` and asserts byte-for-byte stdout equality!
+fn run_differential_oracle(
+    tag: &str,
+    tc: &JdkToolchain,
+    javac_flags: &[&str],
+    sources: &[(&str, &str)],
+    main_class: &str,
+) {
+    let work = temp_dir(&format!("{}_{}", tag, tc.name));
+    let orig_src_dir = work.join("orig_src");
+    let orig_cls_dir = work.join("orig_cls");
+    let decomp_src_dir = work.join("decomp_src");
+    let recomp_cls_dir = work.join("recomp_cls");
+    fs::create_dir_all(&orig_src_dir).unwrap();
+    fs::create_dir_all(&orig_cls_dir).unwrap();
+    fs::create_dir_all(&decomp_src_dir).unwrap();
+    fs::create_dir_all(&recomp_cls_dir).unwrap();
+
+    // 1. Write & compile original sources
+    let mut orig_java_files = Vec::new();
+    for (rel, code) in sources {
+        let p = orig_src_dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, code).unwrap();
+        orig_java_files.push(p);
+    }
+
+    let c1 = Command::new(&tc.javac)
+        .arg("-encoding")
+        .arg("UTF-8")
+        .args(javac_flags)
+        .arg("-d")
+        .arg(&orig_cls_dir)
+        .args(&orig_java_files)
+        .output()
+        .expect("failed to execute javac");
+    assert!(
+        c1.status.success(),
+        "[{} / {}] original javac failed:\nstdout:\n{}\nstderr:\n{}",
+        tag,
+        tc.name,
+        String::from_utf8_lossy(&c1.stdout),
+        String::from_utf8_lossy(&c1.stderr)
+    );
+
+    // 2. Execute original bytecode with -Xverify:all
+    let r1 = Command::new(&tc.java)
+        .arg("-Xverify:all")
+        .arg("-cp")
+        .arg(&orig_cls_dir)
+        .arg(main_class)
+        .output()
+        .expect("failed to execute java");
+    assert!(
+        r1.status.success(),
+        "[{} / {}] original java failed:\nstderr:\n{}",
+        tag,
+        tc.name,
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    // 3. Parse all compiled .class files and decompile via jprism-decompiler
+    let mut class_paths = Vec::new();
+    collect_files_with_ext(&orig_cls_dir, "class", &mut class_paths);
+    assert!(!class_paths.is_empty(), "no .class files compiled");
+
+    let raw_bytes: Vec<Vec<u8>> = class_paths
+        .iter()
+        .map(|p| fs::read(p).unwrap())
+        .collect();
+    let parsed: Vec<ClassFile<'_>> = raw_bytes
+        .iter()
+        .map(|b| ClassFile::parse(b).expect("ClassFile::parse failed"))
+        .collect();
+
+    let bundles = decompile_bundle(&parsed, &DecompileOptions::default())
+        .unwrap_or_else(|e| panic!("[{} / {}] decompile_bundle failed: {e}", tag, tc.name));
+
+    let mut decomp_java_files = Vec::new();
+    let mut all_decompiled_dump = String::new();
+    for (internal_name, java_src) in &bundles {
+        let p = decomp_src_dir.join(format!("{internal_name}.java"));
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, java_src).unwrap();
+        decomp_java_files.push(p);
+        all_decompiled_dump.push_str(&format!("// === {internal_name}.java ===\n{java_src}\n"));
+    }
+
+    // 4. Recompile decompiled sources with the same JDK
+    let c2 = Command::new(&tc.javac)
+        .arg("-encoding")
+        .arg("UTF-8")
+        .arg("-d")
+        .arg(&recomp_cls_dir)
+        .args(&decomp_java_files)
+        .output()
+        .expect("failed to execute javac for recompilation");
+    assert!(
+        c2.status.success(),
+        "[{} / {}] RECOMPILE javac failed!\nstderr:\n{}\n--- DECOMPILED SOURCE ---\n{}",
+        tag,
+        tc.name,
+        String::from_utf8_lossy(&c2.stderr),
+        all_decompiled_dump
+    );
+
+    // 5. Execute recompiled bytecode with -Xverify:all and compare stdout byte-for-byte!
+    let r2 = Command::new(&tc.java)
+        .arg("-Xverify:all")
+        .arg("-cp")
+        .arg(&recomp_cls_dir)
+        .arg(main_class)
+        .output()
+        .expect("failed to execute recompiled java");
+    assert!(
+        r2.status.success(),
+        "[{} / {}] RECOMPILED java -Xverify:all failed!\nstderr:\n{}\n--- DECOMPILED SOURCE ---\n{}",
+        tag,
+        tc.name,
+        String::from_utf8_lossy(&r2.stderr),
+        all_decompiled_dump
+    );
+
+    assert_eq!(
+        r2.stdout,
+        r1.stdout,
+        "[{} / {}] STDOUT BYTE MISMATCH!\n--- EXPECTED ---\n{}\n--- ACTUAL ---\n{}\n--- DECOMPILED SOURCE ---\n{}",
+        tag,
+        tc.name,
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r2.stdout),
+        all_decompiled_dump
+    );
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn oracle_real_world_try_with_resources_string_switch_annotations_and_wide_ops() {
+    let src = r#"
+import java.lang.annotation.*;
+
+@Retention(RetentionPolicy.RUNTIME)
+@interface Route {
+    String value();
+    String[] methods() default {"GET"};
+}
+
+@Route(value = "/api/v2/items", methods = {"POST", "DELETE"})
+public class RealWorldOracle {
+    private int x;
+
+    public RealWorldOracle(int x) {
+        this.x = x;
+    }
+
+    static class TrackedResource implements AutoCloseable {
+        final String name;
+        final boolean failClose;
+        TrackedResource(String name, boolean failClose) {
+            this.name = name;
+            this.failClose = failClose;
+            System.out.println("open:" + name);
+        }
+        public void close() {
+            System.out.println("close:" + name);
+            if (failClose) {
+                throw new IllegalStateException("close-err:" + name);
+            }
+        }
+    }
+
+    static String tryWithResources(boolean bodyFail, boolean closeFail) {
+        try (TrackedResource r = new TrackedResource("res", closeFail)) {
+            if (bodyFail) {
+                throw new IllegalArgumentException("body-err");
+            }
+            return "ok:" + r.name;
+        } catch (Exception e) {
+            return "caught:" + e.getMessage() + ":sup=" + e.getSuppressed().length;
+        }
+    }
+
+    static int switchOnString(String s) {
+        switch (s) {
+            case "alpha": return 1;
+            case "beta": return 2;
+            case "gamma":
+            case "delta": return 34;
+            default: return -1;
+        }
+    }
+
+    static long wideStackOps(long[] arr, int idx, double d) {
+        arr[idx] += 100L;
+        double[] darr = new double[] { d, d * 2.0 };
+        darr[0] += 0.5;
+        return arr[idx] + (long) (darr[0] * 10.0) + (long) (darr[1] * 10.0);
+    }
+
+    static String varargsJoin(String sep, String... items) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.length; i++) {
+            if (i > 0) sb.append(sep);
+            sb.append(items[i]);
+        }
+        return sb.toString();
+    }
+
+    static String multiCatch(int mode) {
+        try {
+            if (mode == 1) throw new IllegalArgumentException("iae");
+            if (mode == 2) throw new IllegalStateException("ise");
+            return "none";
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return "mc:" + e.getMessage();
+        }
+    }
+
+    public static void main(String[] args) {
+        Route r = RealWorldOracle.class.getAnnotation(Route.class);
+        System.out.println("ann=" + r.value() + ":" + String.join(",", r.methods()));
+        System.out.println("field=" + new RealWorldOracle(77).x);
+        System.out.println("twr1=" + tryWithResources(false, false));
+        System.out.println("twr2=" + tryWithResources(true, false));
+        System.out.println("twr3=" + tryWithResources(true, true));
+        System.out.println("twr4=" + tryWithResources(false, true));
+        System.out.println("sw=" + switchOnString("alpha") + "," + switchOnString("beta") + "," + switchOnString("gamma") + "," + switchOnString("delta") + "," + switchOnString("z"));
+        System.out.println("wide=" + wideStackOps(new long[] { 5L, 6L }, 1, 1.5));
+        System.out.println("va=" + varargsJoin("-", "a", "b", "c"));
+        System.out.println("mc=" + multiCatch(0) + "," + multiCatch(1) + "," + multiCatch(2));
+    }
+}
+"#;
+
+    for tc in available_toolchains() {
+        run_differential_oracle(
+            "realworld",
+            &tc,
+            &["-g"],
+            &[("RealWorldOracle.java", src)],
+            "RealWorldOracle",
+        );
+    }
+}
+
+
+#[test]
+fn oracle_arithmetic_types_casts_arrays_and_ieee754() {
+    let src = r#"
+public class ArithOracle {
+    static int counter = 0;
+
+    static int step(String tag, int v) {
+        counter++;
+        System.out.println("step:" + tag + ":" + counter + ":" + v);
+        return v;
+    }
+
+    static boolean cmpNan(double a, double b) {
+        System.out.println((a < b) + "," + (a <= b) + "," + (a > b) + "," + (a >= b) + "," + (a == b) + "," + (a != b));
+        System.out.println((!(a < b)) + "," + (!(a <= b)) + "," + (!(a > b)) + "," + (!(a >= b)));
+        if (a < b) return true;
+        if (a >= b) return false;
+        return a != b;
+    }
+
+    static int evalOrder() {
+        int a = step("A", 3);
+        int b = step("B", 7);
+        int r1 = b * 10 + a;
+        int r2 = step("C", 2) + step("D", 5) * step("E", 4);
+        int[] arr = new int[] { 10, 20, 30 };
+        arr[step("IDX", 1)] += step("VAL", 5);
+        return r1 + r2 + arr[0] + arr[1] + arr[2];
+    }
+
+    static void primitivesAndCasts() {
+        byte b = (byte) 200;
+        short s = (short) -30000;
+        char c = 'Z';
+        int i = Integer.MIN_VALUE;
+        long l = Long.MIN_VALUE;
+        float f = -0.0f;
+        double d = -0.0d;
+        System.out.println("b=" + b + " s=" + s + " c=" + c + " i=" + i + " l=" + l);
+        System.out.println("f=" + Float.floatToRawIntBits(f) + " d=" + Double.doubleToRawLongBits(d));
+        System.out.println("inf=" + Double.POSITIVE_INFINITY + "," + Double.NEGATIVE_INFINITY + "," + Double.NaN);
+        System.out.println("shifts=" + (i >>> 1) + "," + (i >> 1) + "," + (l >>> 1) + "," + (~0xF0F0));
+        System.out.println("narrow=" + ((byte) (b + 1)) + "," + ((char) (c + 1)) + "," + ((short) (s - 1)));
+        System.out.println("concat=" + ("" + 1 + 2) + "," + ("v=" + (1 + 2)) + "," + "你好\0😀");
+    }
+
+    static void arrays() {
+        boolean[] flags = new boolean[] { true, false, true };
+        flags[1] = !flags[2];
+        byte[] bs = new byte[] { 1, -2, 127 };
+        int[][] mat = new int[2][3];
+        for (int r = 0; r < mat.length; r++) {
+            for (int col = 0; col < mat[r].length; col++) {
+                mat[r][col] = r * 10 + col;
+            }
+        }
+        System.out.println(flags[0] + "," + flags[1] + "," + flags[2] + "," + bs[1] + "," + mat[1][2]);
+    }
+
+    public static void main(String[] args) {
+        System.out.println("eval=" + evalOrder());
+        System.out.println("nan1=" + cmpNan(Double.NaN, 1.0));
+        System.out.println("nan2=" + cmpNan(1.0, Double.NaN));
+        System.out.println("nan3=" + cmpNan(1.0, 2.0));
+        System.out.println("nan4=" + cmpNan(2.0, 2.0));
+        primitivesAndCasts();
+        arrays();
+    }
+}
+"#;
+
+    for tc in available_toolchains() {
+        run_differential_oracle("arith_g", &tc, &["-g"], &[("ArithOracle.java", src)], "ArithOracle");
+        run_differential_oracle("arith_nog", &tc, &["-g:none"], &[("ArithOracle.java", src)], "ArithOracle");
+    }
+}
+
+#[test]
+fn oracle_control_flow_loops_switch_and_short_circuit() {
+    let src = r#"
+public class ControlFlowOracle {
+    static boolean sideEffect(String tag, boolean res) {
+        System.out.print("[" + tag + "=" + res + "]");
+        return res;
+    }
+
+    static int fib(int n) {
+        int a = 0;
+        int b = 1;
+        for (int i = 0; i < n; i++) {
+            int next = a + b;
+            a = b;
+            b = next;
+        }
+        return a;
+    }
+
+    static String rotate3(int n) {
+        int a = 1, b = 2, c = 3;
+        int k = 0;
+        do {
+            int t = a;
+            a = b;
+            b = c;
+            c = t;
+            k++;
+        } while (k < n);
+        return a + "," + b + "," + c;
+    }
+
+    static int labeledLoops() {
+        int sum = 0;
+        outer:
+        for (int i = 0; i < 6; i++) {
+            for (int j = 0; j < 6; j++) {
+                if (j == 2) continue;
+                if (i == 3 && j == 4) continue outer;
+                if (i == 5 && j == 1) break outer;
+                sum += i * 10 + j;
+            }
+        }
+        return sum;
+    }
+
+    static int switches(int x) {
+        int acc = 0;
+        // tableswitch with fallthrough + multi-case
+        switch (x) {
+            case 0:
+            case 1:
+                acc += 10;
+                break;
+            case 2:
+                acc += 20;
+                // intentional fallthrough!
+            case 3:
+                acc += 3;
+                break;
+            case 5:
+                acc += 50;
+                break;
+            default:
+                acc -= 1;
+                break;
+        }
+        // lookupswitch
+        switch (x * 1000) {
+            case 1000: return acc + 100;
+            case 3000: return acc + 300;
+            case 999000: return acc + 999;
+            default: return acc;
+        }
+    }
+
+    static void shortCircuitAndTernary(int x, int y) {
+        if (sideEffect("A", x > 0) && sideEffect("B", y > 0)) {
+            System.out.print(":AND_T ");
+        } else {
+            System.out.print(":AND_F ");
+        }
+        if (sideEffect("C", x > 0) || sideEffect("D", y > 0)) {
+            System.out.print(":OR_T ");
+        } else {
+            System.out.print(":OR_F ");
+        }
+        boolean b = (x > 0 && y < 10) || (x == -5);
+        int tern = b ? (x + 100) : (y - 100);
+        System.out.println("b=" + b + " t=" + tern);
+    }
+
+    static String slotReuse(int n) {
+        int r = 0;
+        {
+            int x = n * 2;
+            r += x;
+        }
+        {
+            String s = "val=" + r;
+            return s + "!";
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("fib=" + fib(0) + "," + fib(1) + "," + fib(10));
+        System.out.println("rot=" + rotate3(1) + ";" + rotate3(2) + ";" + rotate3(4));
+        System.out.println("labeled=" + labeledLoops());
+        for (int i = -1; i <= 6; i++) {
+            System.out.println("sw(" + i + ")=" + switches(i));
+        }
+        shortCircuitAndTernary(1, 2);
+        shortCircuitAndTernary(0, 2);
+        shortCircuitAndTernary(1, 0);
+        shortCircuitAndTernary(-5, 0);
+        System.out.println(slotReuse(21));
+    }
+}
+"#;
+
+    for tc in available_toolchains() {
+        run_differential_oracle("cfg_g", &tc, &["-g"], &[("ControlFlowOracle.java", src)], "ControlFlowOracle");
+        run_differential_oracle("cfg_nog", &tc, &["-g:none"], &[("ControlFlowOracle.java", src)], "ControlFlowOracle");
+    }
+}
+
+#[test]
+fn oracle_exceptions_try_catch_finally_and_synchronized() {
+    let src = r#"
+import java.io.IOException;
+
+public class ExceptionOracle {
+    static final Object LOCK = new Object();
+    static int shared = 0;
+
+    static void maybeThrow(int mode) throws IOException {
+        if (mode == 1) throw new IllegalArgumentException("bad-arg");
+        if (mode == 2) throw new IOException("io-boom");
+        if (mode == 3) {
+            int z = 1 / 0;
+            System.out.println(z);
+        }
+    }
+
+    static String tryVarMutation(int mode) {
+        int stage = 0;
+        try {
+            stage = 1;
+            maybeThrow(mode);
+            stage = 2;
+            if (mode == 4) {
+                throw new IllegalStateException("after-stage-2");
+            }
+            stage = 3;
+        } catch (IllegalArgumentException e) {
+            return "IAE:" + stage + ":" + e.getMessage();
+        } catch (IOException e) {
+            return "IOE:" + stage + ":" + e.getMessage();
+        } catch (RuntimeException e) {
+            return "RE:" + stage + ":" + e.getClass().getSimpleName();
+        }
+        return "OK:" + stage;
+    }
+
+    static String tryWithFinally(int mode) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            sb.append("T");
+            if (mode == 1) {
+                sb.append("R");
+                return sb.toString();
+            }
+            if (mode == 2) {
+                throw new RuntimeException("boom");
+            }
+            sb.append("N");
+        } catch (RuntimeException e) {
+            sb.append("C");
+        } finally {
+            sb.append("F");
+        }
+        sb.append("A");
+        return sb.toString();
+    }
+
+    static int nestedTry(int mode) {
+        int x = 10;
+        try {
+            try {
+                if (mode == 1) throw new IllegalArgumentException();
+                if (mode == 2) throw new IOException();
+                x += 5;
+            } catch (IllegalArgumentException e) {
+                x += 100;
+            }
+        } catch (IOException e) {
+            x += 1000;
+        }
+        return x;
+    }
+
+    static int syncTest(boolean fail) {
+        synchronized (LOCK) {
+            shared += 7;
+            if (fail) {
+                throw new IllegalStateException("sync-fail");
+            }
+            return shared;
+        }
+    }
+
+    public static void main(String[] args) {
+        for (int m = 0; m <= 4; m++) {
+            System.out.println("mut(" + m + ")=" + tryVarMutation(m));
+        }
+        for (int m = 0; m <= 2; m++) {
+            System.out.println("fin(" + m + ")=" + tryWithFinally(m));
+        }
+        for (int m = 0; m <= 2; m++) {
+            System.out.println("nest(" + m + ")=" + nestedTry(m));
+        }
+        System.out.println("sync1=" + syncTest(false));
+        try {
+            syncTest(true);
+        } catch (IllegalStateException e) {
+            System.out.println("sync2=" + e.getMessage() + ":" + shared);
+        }
+    }
+}
+"#;
+
+    for tc in available_toolchains() {
+        run_differential_oracle("exc_g", &tc, &["-g"], &[("ExceptionOracle.java", src)], "ExceptionOracle");
+        run_differential_oracle("exc_nog", &tc, &["-g:none"], &[("ExceptionOracle.java", src)], "ExceptionOracle");
+    }
+}
+
+#[test]
+fn oracle_oop_inheritance_enums_inner_classes_and_lambdas() {
+    let src = r##"
+package demo.oop;
+
+import java.util.function.Function;
+import java.util.function.IntBinaryOperator;
+
+public class OopOracle {
+    public static final String CONST_TAG = "v1";
+    static int initOrder;
+
+    static {
+        initOrder = 100;
+    }
+
+    public enum Op {
+        ADD("+", 1),
+        SUB("-", -1);
+
+        private final String sym;
+        private final int sign;
+        Op(String sym, int sign) {
+            this.sym = sym;
+            this.sign = sign;
+        }
+        public String sym() { return sym; }
+        public int apply(int a, int b) { return a + sign * b; }
+    }
+
+    public enum SimpleColor {
+        RED, GREEN, BLUE
+    }
+
+    public interface Greeter {
+        String greet(String name);
+        default String loudGreet(String name) {
+            return greet(name).toUpperCase();
+        }
+        static String prefix() {
+            return "HI:";
+        }
+    }
+
+    public static class Base implements Greeter {
+        protected final int baseVal;
+        public Base() {
+            this(42);
+        }
+        public Base(int v) {
+            this.baseVal = v;
+        }
+        public String greet(String name) {
+            return Greeter.prefix() + name + "#" + baseVal;
+        }
+    }
+
+    public static class Derived extends Base {
+        private final String extra;
+        public Derived(int v, String extra) {
+            super(v + 1);
+            this.extra = extra;
+        }
+        public String greet(String name) {
+            return super.greet(name) + "/" + extra;
+        }
+    }
+
+    static String pick(String s) {
+        return "str:" + s;
+    }
+
+    static String pick(Integer i) {
+        return "int:" + i;
+    }
+
+    static int runLambda(int base, int x, int y) {
+        IntBinaryOperator op = (a, b) -> a * base + b;
+        Function<String, Integer> lenFn = String::length;
+        return op.applyAsInt(x, y) + lenFn.apply("jprism");
+    }
+
+    public static void main(String[] args) {
+        Base b1 = new Base();
+        Derived d1 = new Derived(9, "ok");
+        System.out.println(CONST_TAG + ":" + initOrder);
+        System.out.println(b1.greet("a") + "|" + d1.loudGreet("b"));
+        System.out.println("inst=" + (d1 instanceof Base) + "," + (b1 instanceof Derived));
+        System.out.println(pick((String) null) + "|" + pick((Integer) null));
+        System.out.println("color=" + SimpleColor.GREEN + ":" + SimpleColor.values().length + ":" + Op.ADD.sym() + Op.ADD.apply(8, 3) + ":" + Op.SUB.apply(8, 3));
+        System.out.println("lam=" + runLambda(10, 3, 4));
+    }
+}
+"##;
+
+    for tc in available_toolchains() {
+        run_differential_oracle(
+            "oop",
+            &tc,
+            &["-g"],
+            &[("demo/oop/OopOracle.java", src)],
+            "demo.oop.OopOracle",
+        );
+    }
+}
+
+#[test]
+fn oracle_jdk27_records_sealed_and_string_concat() {
+    let Some(tc) = available_toolchains()
+        .into_iter()
+        .find(|t| t.is_modern)
+    else {
+        return;
+    };
+
+    let src = r#"
+package modern;
+
+public sealed interface Shape permits Shape.Circle, Shape.Rect {
+    double area();
+
+    record Circle(double r) implements Shape {
+        public double area() {
+            return 3.0 * r * r;
+        }
+    }
+
+    record Rect(double w, double h) implements Shape {
+        public double area() {
+            return w * h;
+        }
+    }
+
+    static String describe(Shape s) {
+        if (s instanceof Circle) {
+            Circle c = (Circle) s;
+            return "circle(" + c.r() + ")=" + c.area() + " eq=" + c.equals(new Circle(c.r()));
+        } else {
+            Rect rc = (Rect) s;
+            return "rect(" + rc.w() + "x" + rc.h() + ")=" + rc.area() + " str=" + rc.toString();
+        }
+    }
+
+    static void main(String[] args) {
+        Shape c = new Circle(2.0);
+        Shape r = new Rect(3.0, 4.0);
+        System.out.println(describe(c));
+        System.out.println(describe(r));
+    }
+}
+"#;
+
+    run_differential_oracle(
+        "jdk27_modern",
+        &tc,
+        &["-g"],
+        &[("modern/Shape.java", src)],
+        "modern.Shape",
+    );
+}
+
+#[test]
+fn oracle_cli_decompile_single_class_and_jar() {
+    let bin = env!("CARGO_BIN_EXE_jprism");
+    let work = temp_dir("cli_decompile");
+    let orig_src = work.join("orig");
+    let orig_cls = work.join("cls");
+    let out_jar_decomp = work.join("jar_decomp");
+    let recomp_cls = work.join("recomp");
+    fs::create_dir_all(orig_src.join("pkg")).unwrap();
+    fs::create_dir_all(&orig_cls).unwrap();
+    fs::create_dir_all(&recomp_cls).unwrap();
+
+    fs::write(
+        orig_src.join("pkg/CliApp.java"),
+        r#"
+package pkg;
+
+public class CliApp {
+    public static class Pair {
+        public final int a;
+        public final int b;
+        public Pair(int a, int b) {
+            this.a = a;
+            this.b = b;
+        }
+        public int sum() {
+            return a + b;
+        }
+    }
+
+    public static void main(String[] args) {
+        Pair p = new Pair(17, 25);
+        System.out.println("sum=" + p.sum());
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Compile original
+    let st = Command::new("javac")
+        .arg("-d")
+        .arg(&orig_cls)
+        .arg(orig_src.join("pkg/CliApp.java"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    // Capture expected output
+    let orig_out = Command::new("java")
+        .arg("-Xverify:all")
+        .arg("-cp")
+        .arg(&orig_cls)
+        .arg("pkg.CliApp")
+        .output()
+        .unwrap();
+    assert!(orig_out.status.success());
+
+    // Test 1: `jprism decompile <single.class>` prints valid Java to stdout
+    let single_out = Command::new(bin)
+        .args(["decompile"])
+        .arg(orig_cls.join("pkg/CliApp$Pair.class"))
+        .output()
+        .unwrap();
+    assert!(single_out.status.success(), "single class decompile failed");
+    let single_src = String::from_utf8(single_out.stdout).unwrap();
+    assert!(
+        single_src.contains("class CliApp$Pair"),
+        "unexpected single output:\n{single_src}"
+    );
+
+    // Test 2: Pack into JAR and run `jprism decompile app.jar -o out_jar_decomp`
+    let jar_path = work.join("app.jar");
+    let st = Command::new("jar")
+        .arg("cf")
+        .arg(&jar_path)
+        .arg("-C")
+        .arg(&orig_cls)
+        .arg(".")
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let jar_decomp = Command::new(bin)
+        .args(["decompile"])
+        .arg(&jar_path)
+        .arg("-o")
+        .arg(&out_jar_decomp)
+        .output()
+        .unwrap();
+    assert!(
+        jar_decomp.status.success(),
+        "jar decompile failed: {}",
+        String::from_utf8_lossy(&jar_decomp.stderr)
+    );
+
+    // Recompile CLI output and verify byte-exact stdout with -Xverify:all!
+    let mut java_files = Vec::new();
+    collect_files_with_ext(&out_jar_decomp, "java", &mut java_files);
+    assert_eq!(java_files.len(), 1, "expected Pair nested inside CliApp.java");
+
+    let c2 = Command::new("javac")
+        .arg("-d")
+        .arg(&recomp_cls)
+        .args(&java_files)
+        .output()
+        .unwrap();
+    assert!(
+        c2.status.success(),
+        "recompiling CLI output failed:\n{}",
+        String::from_utf8_lossy(&c2.stderr)
+    );
+
+    let r2 = Command::new("java")
+        .arg("-Xverify:all")
+        .arg("-cp")
+        .arg(&recomp_cls)
+        .arg("pkg.CliApp")
+        .output()
+        .unwrap();
+    assert!(r2.status.success());
+    assert_eq!(r2.stdout, orig_out.stdout);
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn oracle_accuracy_regression_control_flow_inners_anons_and_generics() {
+    let src = r##"
+package demo.accuracy;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+
+public class AccuracyOracle {
+    private final String outerTag;
+
+    public AccuracyOracle(String tag) {
+        this.outerTag = tag;
+    }
+
+    // 1. try-wrapped while loop with break (GetFirstFrameFromVideoUtils pattern)
+    static int readStreamLoop(byte[] data) throws IOException {
+        int total = 0;
+        byte[] buf = new byte[4];
+        try (ByteArrayInputStream in = new ByteArrayInputStream(data)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+            }
+        }
+        return total;
+    }
+
+    // 2. Nested try/catch/finally + post-if preservation (ZipSyncUtils pattern)
+    static String nestedTryCatchFinally(int mode) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            try {
+                sb.append("start:");
+                if (mode == 1) throw new IllegalArgumentException("e1");
+                if (mode == 2) throw new IllegalStateException("e2");
+                sb.append("ok:");
+            } catch (IllegalArgumentException e) {
+                sb.append("c1:");
+            } catch (Exception e) {
+                sb.append("c2:");
+            }
+        } finally {
+            sb.append("fin:");
+        }
+        if (mode >= 0) {
+            sb.append("after");
+        }
+        return sb.toString();
+    }
+
+    // 3. try/catch inside for loop with early returns in both try & catch (FileSystemPreferences pattern)
+    static int tryInLoopEarlyReturn(int[] arr) {
+        int err = 0;
+        for (int i = 0; i < arr.length; i++) {
+            try {
+                int v = arr[i];
+                if (v < 0) throw new IOException("neg");
+                err = v;
+                if (v == 42) {
+                    return 100 + i;
+                }
+            } catch (IOException e) {
+                // ignore and continue
+            }
+            try {
+                if (arr[i] == 99) throw new InterruptedException("stop");
+            } catch (InterruptedException e) {
+                return -err;
+            }
+        }
+        return err;
+    }
+
+    // 4. switch inside try exiting to try-follow (EncryptionKey pattern)
+    static int switchInsideTry(int k) {
+        int res = -1;
+        try {
+            switch (k) {
+                case 1:
+                case 3:
+                    res = 11;
+                    break;
+                case 2:
+                    return 22;
+                default:
+                    throw new IllegalArgumentException("bad:" + k);
+            }
+        } catch (IllegalArgumentException e) {
+            return -99;
+        }
+        return res * 10;
+    }
+
+    // 5. Stack-buffered arr[j++] + pc=0 loop param update + nested switch labeled break
+    static String stackPostIncAndNestedSwitch(int[] nums, int k) {
+        int[] dst = new int[nums.length];
+        int j = 0;
+        for (int i = 0; i < nums.length; i++) {
+            dst[j++] = nums[i] + j;
+        }
+        int acc = 0;
+        while (k > 0) {
+            acc += k;
+            k--;
+        }
+        int sw = 0;
+        outer:
+        switch (nums.length) {
+            case 3:
+                switch (nums[0]) {
+                    case 10:
+                        sw = 1;
+                        break;
+                    case 20:
+                        sw = 2;
+                        break outer;
+                }
+                sw += 100;
+                break;
+            default:
+                sw = -1;
+        }
+        return Arrays.toString(dst) + "|" + acc + "|" + sw;
+    }
+
+    // 6. Deferred super(cond ? a : b) + multi-level non-static inner classes (Outer.Mid.Inner)
+    static class BaseMsg {
+        final String msg;
+        BaseMsg(String msg) { this.msg = msg; }
+    }
+    static class SubMsg extends BaseMsg {
+        SubMsg(String a, String b) {
+            super(a == null ? b : a + ":" + b);
+        }
+    }
+
+    class Mid {
+        final String midTag;
+        Mid(String m) { this.midTag = m; }
+        class Inner {
+            String describe() {
+                return AccuracyOracle.this.outerTag + "/" + Mid.this.midTag;
+            }
+        }
+        String runInner() {
+            return new Inner().describe();
+        }
+    }
+    class SubMid extends Mid {
+        SubMid(String m) {
+            super(m + "!");
+        }
+    }
+
+    // 7. Generic class + anonymous Comparator<String> + Runnable inlining + loop-var lambda capture + assert
+    static class Box<T extends Comparable<T>> {
+        private final T value;
+        Box(T value) {
+            assert value != null;
+            this.value = value;
+        }
+        T get() { return value; }
+        int cmp(Box<T> other) { return this.value.compareTo(other.value); }
+    }
+
+    static String anonsLambdasAndGenerics(boolean empty) {
+        List<String> list = empty ? Collections.emptyList() : new ArrayList<>(Arrays.asList("bb", "a", "ccc"));
+        String[] arr = list.toArray(new String[0]);
+        Arrays.sort(arr, new Comparator<String>() {
+            public int compare(String a, String b) {
+                return a.length() - b.length();
+            }
+        });
+        final StringBuilder out = new StringBuilder();
+        Runnable r = new Runnable() {
+            public void run() {
+                out.append(Arrays.toString(arr));
+            }
+        };
+        r.run();
+        for (int i = 0; i < arr.length; i++) {
+            String cur = arr[i];
+            Arrays.asList(1, 2).forEach(n -> out.append("|").append(cur).append(n));
+        }
+        Box<String> b1 = new Box<>("alpha");
+        Box<String> b2 = new Box<>("beta");
+        return out + "|" + b1.get() + ":" + (b1.cmp(b2) < 0);
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("read=" + readStreamLoop(new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9}));
+        System.out.println("tcf=" + nestedTryCatchFinally(0) + ";" + nestedTryCatchFinally(1) + ";" + nestedTryCatchFinally(2));
+        System.out.println("loop=" + tryInLoopEarlyReturn(new int[]{-1, 5, 42, 99}) + ";" + tryInLoopEarlyReturn(new int[]{7, 99, 42}) + ";" + tryInLoopEarlyReturn(new int[]{3, -2, 8}));
+        System.out.println("sw=" + switchInsideTry(1) + ";" + switchInsideTry(2) + ";" + switchInsideTry(3) + ";" + switchInsideTry(9));
+        System.out.println("s5=" + stackPostIncAndNestedSwitch(new int[]{10, 20, 30}, 4) + ";" + stackPostIncAndNestedSwitch(new int[]{20, 1, 2}, 3));
+        AccuracyOracle o = new AccuracyOracle("OUT");
+        Mid m = o.new Mid("MID");
+        SubMid sm = o.new SubMid("SUB");
+        System.out.println("inner=" + new SubMsg(null, "B").msg + ";" + new SubMsg("A", "B").msg + ";" + m.runInner() + ";" + sm.runInner());
+        System.out.println("gen=" + anonsLambdasAndGenerics(false) + ";" + anonsLambdasAndGenerics(true));
+    }
+}
+"##;
+
+    for tc in available_toolchains() {
+        run_differential_oracle(
+            "accuracy_g",
+            &tc,
+            &["-g"],
+            &[("demo/accuracy/AccuracyOracle.java", src)],
+            "demo.accuracy.AccuracyOracle",
+        );
+        run_differential_oracle(
+            "accuracy_nog",
+            &tc,
+            &["-g:none"],
+            &[("demo/accuracy/AccuracyOracle.java", src)],
+            "demo.accuracy.AccuracyOracle",
+        );
+    }
+}
+
+#[test]
+fn oracle_jdk27_switch_bootstraps_and_sealed_interfaces() {
+    let Some(tc) = available_toolchains()
+        .into_iter()
+        .find(|t| t.is_modern)
+    else {
+        return;
+    };
+
+    let src = r#"
+package modern.sw;
+
+public class SwitchModernOracle {
+    public sealed interface Node permits Branch, Leaf {
+        int score();
+    }
+    public non-sealed interface Branch extends Node {}
+    public static final class Leaf implements Node {
+        final int v;
+        public Leaf(int v) { this.v = v; }
+        public int score() { return v; }
+    }
+    public static class CustomBranch implements Branch {
+        final int v;
+        public CustomBranch(int v) { this.v = v; }
+        public int score() { return v * 2; }
+    }
+
+    static int nullSafeStringSwitch(String s) {
+        return switch (s) {
+            case null -> -1;
+            case "true" -> 1;
+            case "false" -> 0;
+            default -> 99;
+        };
+    }
+
+    static String patternSwitch(Object o) {
+        return switch (o) {
+            case null -> "null";
+            case Integer i -> "int:" + i;
+            case String s -> "str:" + s.length();
+            case Node n -> "node:" + n.score();
+            default -> "other";
+        };
+    }
+
+    public static void main(String[] args) {
+        System.out.println("s=" + nullSafeStringSwitch(null) + "," + nullSafeStringSwitch("true") + "," + nullSafeStringSwitch("false") + "," + nullSafeStringSwitch("x"));
+        System.out.println("p=" + patternSwitch(null) + "|" + patternSwitch(7) + "|" + patternSwitch("abc") + "|" + patternSwitch(new Leaf(5)) + "|" + patternSwitch(new CustomBranch(6)) + "|" + patternSwitch(3.14));
+    }
+}
+"#;
+
+    run_differential_oracle(
+        "jdk27_switch_sealed",
+        &tc,
+        &["-g"],
+        &[("modern/sw/SwitchModernOracle.java", src)],
+        "modern.sw.SwitchModernOracle",
+    );
+}
+
+#[test]
+fn oracle_cli_batch_directory_of_jars_per_archive_and_merge() {
+    let bin = env!("CARGO_BIN_EXE_jprism");
+    let work = temp_dir("batch_jars");
+    let src_dir = work.join("src");
+    let cls_a = work.join("cls_a");
+    let cls_b = work.join("cls_b");
+    let cls_loose = work.join("cls_loose");
+    let jar_folder = work.join("lib");
+    let sub_folder = jar_folder.join("sub");
+    fs::create_dir_all(src_dir.join("p1")).unwrap();
+    fs::create_dir_all(src_dir.join("p2")).unwrap();
+    fs::create_dir_all(src_dir.join("p3")).unwrap();
+    fs::create_dir_all(&cls_a).unwrap();
+    fs::create_dir_all(&cls_b).unwrap();
+    fs::create_dir_all(&cls_loose).unwrap();
+    fs::create_dir_all(&sub_folder).unwrap();
+
+    fs::write(
+        src_dir.join("p1/LibA.java"),
+        "package p1; public class LibA { public static int val() { return 19; } }\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("p2/LibB.java"),
+        "package p2; public class LibB { public static int val() { return 23; } }\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("p3/LooseMain.java"),
+        "package p3; public class LooseMain { public static void main(String[] a) { System.out.println(p1.LibA.val() + p2.LibB.val()); } }\n",
+    )
+    .unwrap();
+
+    assert!(Command::new("javac")
+        .arg("-d")
+        .arg(&cls_a)
+        .arg(src_dir.join("p1/LibA.java"))
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("javac")
+        .arg("-d")
+        .arg(&cls_b)
+        .arg(src_dir.join("p2/LibB.java"))
+        .status()
+        .unwrap()
+        .success());
+    let cp = format!("{}:{}", cls_a.display(), cls_b.display());
+    assert!(Command::new("javac")
+        .arg("-cp")
+        .arg(&cp)
+        .arg("-d")
+        .arg(&cls_loose)
+        .arg(src_dir.join("p3/LooseMain.java"))
+        .status()
+        .unwrap()
+        .success());
+
+    let jar_a = jar_folder.join("lib-a.jar");
+    let jar_b = sub_folder.join("lib-b.jar");
+    assert!(Command::new("jar")
+        .arg("cf")
+        .arg(&jar_a)
+        .arg("-C")
+        .arg(&cls_a)
+        .arg(".")
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("jar")
+        .arg("cf")
+        .arg(&jar_b)
+        .arg("-C")
+        .arg(&cls_b)
+        .arg(".")
+        .status()
+        .unwrap()
+        .success());
+    // Also drop a loose .class, a corrupt placeholder .jar, and an unrelated .txt into the folder!
+    fs::copy(
+        cls_loose.join("p3/LooseMain.class"),
+        jar_folder.join("LooseMain.class"),
+    )
+    .unwrap();
+    fs::write(jar_folder.join("corrupt.jar"), b"not a zip at all").unwrap();
+    fs::write(jar_folder.join("README.txt"), b"ignore me").unwrap();
+
+    // 1. Default per-archive batch mode on entire directory with --structured
+    let out_per = work.join("out_per");
+    let r1 = Command::new(bin)
+        .args(["decompile"])
+        .arg(&jar_folder)
+        .args(["--structured", "-o"])
+        .arg(&out_per)
+        .output()
+        .unwrap();
+    assert!(
+        r1.status.success(),
+        "per-archive batch failed:\n{}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    assert!(out_per.join("lib-a/sources/p1/LibA.java").exists());
+    assert!(out_per.join("sub/lib-b/sources/p2/LibB.java").exists());
+    assert!(out_per.join("_classes/sources/p3/LooseMain.java").exists());
+    assert!(out_per.join("manifest.json").exists());
+
+    // 2. Merged mode (`--merge`) on entire directory -> single unified tree + recompile + run!
+    let out_merge = work.join("out_merge");
+    let r2 = Command::new(bin)
+        .args(["decompile"])
+        .arg(&jar_folder)
+        .args(["--merge", "-o"])
+        .arg(&out_merge)
+        .output()
+        .unwrap();
+    assert!(
+        r2.status.success(),
+        "merged batch failed:\n{}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    assert!(out_merge.join("p1/LibA.java").exists());
+    assert!(out_merge.join("p2/LibB.java").exists());
+    assert!(out_merge.join("p3/LooseMain.java").exists());
+
+    let recomp = work.join("recomp");
+    fs::create_dir_all(&recomp).unwrap();
+    let mut javas = Vec::new();
+    collect_files_with_ext(&out_merge, "java", &mut javas);
+    let c = Command::new("javac")
+        .arg("-d")
+        .arg(&recomp)
+        .args(&javas)
+        .output()
+        .unwrap();
+    assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+    let run = Command::new("java")
+        .arg("-Xverify:all")
+        .arg("-cp")
+        .arg(&recomp)
+        .arg("p3.LooseMain")
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+
+    // 3. Explicit multi-path input (`jprism decompile lib-a.jar sub/lib-b.jar -o out_multi`)
+    let out_multi = work.join("out_multi");
+    let r3 = Command::new(bin)
+        .args(["decompile"])
+        .arg(&jar_a)
+        .arg(&jar_b)
+        .args(["-o"])
+        .arg(&out_multi)
+        .output()
+        .unwrap();
+    assert!(
+        r3.status.success(),
+        "multi-path batch failed:\n{}",
+        String::from_utf8_lossy(&r3.stderr)
+    );
+    assert!(out_multi.join("lib-a/p1/LibA.java").exists());
+    assert!(out_multi.join("lib-b/p2/LibB.java").exists());
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn oracle_syntax_sugar_foreach_enum_string_switch_twr_finally_and_catch_loop() {
+    let src = r##"
+package demo.sugar;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.Enumeration;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
+public class SugarOracle {
+    enum Mode { FAST, SAFE, TURBO }
+
+    private final List<String> fieldList = Arrays.asList("x", "y", "z");
+
+    static String forEachTests(String[] arr, List<String> items, Map<String, Integer> map) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : arr) {
+            sb.append(s).append(':').append(s.length()).append(',');
+        }
+        for (String it : items) {
+            sb.append(it).append(':').append(it.length()).append(';');
+        }
+        for (String k : map.keySet()) {
+            sb.append(k).append('=').append(map.get(k)).append('|');
+        }
+        return sb.toString();
+    }
+
+    static int enumSwitch(Mode m) {
+        switch (m) {
+            case FAST: return 10;
+            case SAFE: return 20;
+            case TURBO: return 30;
+            default: return -1;
+        }
+    }
+
+    static int stringSwitch(String s) {
+        switch (s.trim()) {
+            case "alpha": return 1;
+            case "beta":
+            case "gamma": return 2;
+            case "Aa": return 3;
+            case "BB": return 4;
+            default: return 0;
+        }
+    }
+
+    static byte[] multiResourceTwr(byte[] input) throws IOException {
+        ByteArrayOutputStream rawOut = new ByteArrayOutputStream();
+        try (BufferedInputStream bi = new BufferedInputStream(new ByteArrayInputStream(input));
+             BufferedOutputStream bo = new BufferedOutputStream(rawOut)) {
+            int b;
+            while ((b = bi.read()) != -1) {
+                bo.write(b ^ 0x5A);
+            }
+        }
+        return rawOut.toByteArray();
+    }
+
+    static int tryWithFinally(StringBuilder log, boolean fail) {
+        int res = 0;
+        try {
+            if (fail) {
+                log.append("fail:");
+                res = -7;
+            } else {
+                log.append("ok:");
+                res = 7;
+            }
+        } finally {
+            log.append("fin;");
+        }
+        return res;
+    }
+
+    // KrbAsReqBuilder.send() pattern: loop whose back-edge comes strictly from catch handler!
+    static int catchEdgeRetryLoop(int failCount) {
+        int attempt = 0;
+        while (true) {
+            try {
+                attempt++;
+                if (attempt <= failCount) {
+                    throw new IOException("retry:" + attempt);
+                }
+                return attempt * 100;
+            } catch (IOException e) {
+                if (attempt >= 5) {
+                    return -attempt;
+                }
+            }
+        }
+    }
+
+    // LdapName.getAll() pattern: anonymous class capturing a side-effecting iterator expression!
+    Enumeration<String> iterEnum() {
+        final Iterator<String> it = this.fieldList.iterator();
+        return new Enumeration<String>() {
+            public boolean hasMoreElements() {
+                return it.hasNext();
+            }
+            public String nextElement() {
+                return it.next();
+            }
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        Map<String, Integer> map = new TreeMap<>();
+        map.put("a", 1);
+        map.put("b", 2);
+        System.out.println("fe=" + forEachTests(new String[]{"p", "q"}, Arrays.asList("r", "s"), map));
+        System.out.println("es=" + enumSwitch(Mode.FAST) + "," + enumSwitch(Mode.SAFE) + "," + enumSwitch(Mode.TURBO));
+        System.out.println("ss=" + stringSwitch(" alpha ") + "," + stringSwitch("beta") + "," + stringSwitch("gamma") + "," + stringSwitch("Aa") + "," + stringSwitch("BB") + "," + stringSwitch("none"));
+        byte[] enc = multiResourceTwr(new byte[]{1, 2, 3, 4});
+        System.out.println("twr=" + Arrays.toString(enc));
+        StringBuilder log = new StringBuilder();
+        int f1 = tryWithFinally(log, false);
+        int f2 = tryWithFinally(log, true);
+        System.out.println("fin=" + f1 + "," + f2 + "," + log);
+        System.out.println("retry=" + catchEdgeRetryLoop(0) + "," + catchEdgeRetryLoop(3) + "," + catchEdgeRetryLoop(9));
+        SugarOracle so = new SugarOracle();
+        Enumeration<String> en = so.iterEnum();
+        StringBuilder eb = new StringBuilder();
+        while (en.hasMoreElements()) {
+            eb.append(en.nextElement());
+        }
+        System.out.println("anon=" + eb);
+    }
+}
+"##;
+
+    for tc in available_toolchains() {
+        run_differential_oracle(
+            "sugar_g",
+            &tc,
+            &["-g"],
+            &[("demo/sugar/SugarOracle.java", src)],
+            "demo.sugar.SugarOracle",
+        );
+        run_differential_oracle(
+            "sugar_nog",
+            &tc,
+            &["-g:none"],
+            &[("demo/sugar/SugarOracle.java", src)],
+            "demo.sugar.SugarOracle",
+        );
+
+        // Also assert idiomatic syntax sugar recovery directly on the decompiled source!
+        let work = std::env::temp_dir().join(format!(
+            "jprism_sugar_check_{}_{}",
+            tc.name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&work);
+        let src_dir = work.join("src");
+        let cls_dir = work.join("cls");
+        let dec_dir = work.join("dec");
+        fs::create_dir_all(src_dir.join("demo/sugar")).unwrap();
+        fs::create_dir_all(&cls_dir).unwrap();
+        fs::create_dir_all(&dec_dir).unwrap();
+        let java_p = src_dir.join("demo/sugar/SugarOracle.java");
+        fs::write(&java_p, src).unwrap();
+        let c = Command::new(&tc.javac)
+            .args(["-g:none", "-d"])
+            .arg(&cls_dir)
+            .arg(&java_p)
+            .output()
+            .unwrap();
+        assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+        let bin = env!("CARGO_BIN_EXE_jprism");
+        let d = Command::new(bin)
+            .args(["decompile"])
+            .arg(&cls_dir)
+            .args(["--merge", "-o"])
+            .arg(&dec_dir)
+            .output()
+            .unwrap();
+        assert!(d.status.success(), "{}", String::from_utf8_lossy(&d.stderr));
+        let decompiled = fs::read_to_string(dec_dir.join("demo/sugar/SugarOracle.java")).unwrap();
+        assert!(decompiled.contains("for (String ") && decompiled.contains(" : p0)"), "missing array for-each:\n{decompiled}");
+        assert!(decompiled.contains(" : p1)"), "missing iterable for-each:\n{decompiled}");
+        assert!(decompiled.contains(" : p2.keySet())"), "missing map.keySet() for-each:\n{decompiled}");
+        assert!(decompiled.contains("case FAST:"), "missing enum switch FAST:\n{decompiled}");
+        assert!(decompiled.contains("case TURBO:"), "missing enum switch TURBO:\n{decompiled}");
+        assert!(!decompiled.contains("$SwitchMap$"), "leaked $SwitchMap$:\n{decompiled}");
+        assert!(decompiled.contains("case \"alpha\":"), "missing String switch alpha:\n{decompiled}");
+        assert!(decompiled.contains("case \"Aa\":"), "missing String switch collision Aa:\n{decompiled}");
+        assert!(decompiled.contains("case \"BB\":"), "missing String switch collision BB:\n{decompiled}");
+        assert!(decompiled.contains("try (BufferedInputStream "), "missing try-with-resources:\n{decompiled}");
+        assert!(decompiled.contains("} finally {"), "missing finally recovery:\n{decompiled}");
+        let _ = fs::remove_dir_all(&work);
+    }
+}
+
+
+

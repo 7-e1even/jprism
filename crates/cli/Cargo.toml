@@ -1,0 +1,29 @@
+[package]
+name = "jprism-cli"
+description = "Pure-Rust Java/Android binary toolkit: decompiler, DEX converter, ObjectStream codec, and call-graph indexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "jprism"
+path = "src/main.rs"
+
+[dependencies]
+jprism-container = { path = "../container" }
+jprism-classfile = { path = "../classfile" }
+jprism-serial = { path = "../serial" }
+jprism-decompiler = { path = "../decompiler" }
+jprism-dex = { path = "../dex" }
+jprism-index = { path = "../index" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+zip.workspace = true

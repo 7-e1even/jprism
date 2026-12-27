@@ -1,0 +1,11 @@
+[package]
+name = "jprism-dex"
+description = "Pure-Rust Android DEX 035–041 parser, Dalvik-to-JVM bytecode lowerer, and deterministic dex2jar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zip.workspace = true

@@ -1,0 +1,5617 @@
+//! Structured CFG recovery: converts basic-block CFG into Arena-allocated `Region` tree
+//! (`if/else`, `while`, `do-while`, `for`, `switch`, `try-catch`, `synchronized`, labeled breaks,
+//! plus a state-machine fallback for irreducible CFGs).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use crate::cfg::{
+    compute_dominators, compute_post_dominators, detect_natural_loops, NaturalLoop,
+};
+use crate::descriptor::JType;
+use crate::ir::{
+    BlockId, CatchRegion, Literal, LoopKind, MethodIr, Region, RegionId, Stmt, StmtId,
+    SwitchCaseKey, SwitchCaseRegion, Terminator, ValueId, ValueOp, VarId, VarKind,
+};
+use crate::types::negate_condition;
+
+#[derive(Debug, Clone)]
+struct TryGroup {
+    id: usize,
+    start_pc: u32,
+    end_pc: u32,
+    try_blocks: BTreeSet<BlockId>,
+    /// Ordered `(catch_type, handler_block)` pairs matching JVM exception table priority.
+    handlers: Vec<(Option<String>, BlockId)>,
+}
+
+#[derive(Debug, Clone)]
+struct BreakTarget {
+    target: BlockId,
+    label: u32,
+    used_labeled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ContinueTarget {
+    header: BlockId,
+    label: u32,
+    used_labeled: bool,
+}
+
+/// Structure `ir`'s CFG into `ir.regions` and set `ir.root_region`.
+pub fn structure_cfg(ir: &mut MethodIr) {
+    if ir.blocks.is_empty() {
+        let empty = ir.alloc_region(Region::Empty);
+        ir.root_region = Some(empty);
+        return;
+    }
+
+    let idom = compute_dominators(&ir.blocks, ir.entry, false);
+    let ipdom = compute_post_dominators(&ir.blocks);
+    let (loops, reducible) = detect_natural_loops(&ir.blocks, ir.entry, &idom);
+    let try_groups = build_try_groups(ir);
+
+    let root = if !reducible && try_groups.is_empty() {
+        build_state_machine_region(ir)
+    } else {
+        let max_steps = (ir.blocks.len().max(16)) * 64;
+        let mut ctx = Structurer {
+            ir,
+            ipdom: &ipdom,
+            loops: &loops,
+            try_groups: &try_groups,
+            active_tries: HashSet::new(),
+            active_loops: HashSet::new(),
+            break_stack: Vec::new(),
+            continue_stack: Vec::new(),
+            next_label: 0,
+            used_labels: HashSet::new(),
+            steps: 0,
+            max_steps,
+            bailed_out: false,
+        };
+        let stop = HashSet::new();
+        let r = ctx.structure_from(ctx.ir.entry, &stop, None);
+        let bailed = ctx.bailed_out;
+        let used_labels = ctx.used_labels;
+
+        if bailed && try_groups.is_empty() {
+            build_state_machine_region(ir)
+        } else {
+            strip_unused_labels(ir, r, &used_labels);
+            r
+        }
+    };
+
+    // Region-level sugar: recover `synchronized`, strip redundant trailing `continue`,
+    // recover `do-while`, `for`, `for-each` loops, `String switch`, and prune dead code.
+    // Region-level sugar: flatten adjacent blocks, recover `synchronized`, strip trailing `continue`,
+    // recover `do-while`, `for`, `for-each`, `String switch`, `try-with-resources`, constructor guards,
+    // and prune dead code after abrupt exits.
+    let root = recover_synchronized_regions(ir, root);
+    let root = strip_trailing_loop_continues(ir, root);
+    let root = flatten_adjacent_blocks(ir, root);
+    let root = recover_for_and_dowhile_loops(ir, root);
+    let root = recover_foreach_loops(ir, root);
+    let root = recover_string_switches(ir, root);
+    let root = prune_unreachable_and_empty(ir, root);
+    let root = flatten_adjacent_blocks(ir, root);
+    let root = recover_try_with_resources(ir, root);
+    let root = recover_simple_finally(ir, root);
+    let root = unwrap_ctor_super_guard(ir, root);
+    let root = prune_unreachable_and_empty(ir, root);
+    ir.root_region = Some(root);
+}
+
+fn build_try_groups(ir: &MethodIr) -> Vec<TryGroup> {
+    // Step 1: Merge exception table rows that represent the SAME logical `(catch_type, handler_block)`
+    // split across either:
+    //  (a) a `try` body split around an inlined early-return `finally` block, OR
+    //  (b) a `finally` (`catch any`) covering both the `try` body AND its sibling `catch` handlers!
+    // Doing this BEFORE grouping handlers with identical `try_blocks` ensures an outer `finally`
+    // covering `T ∪ H1 ∪ H2` becomes an OUTER `TryGroup` wrapping the inner `(T, [H1, H2])`,
+    // instead of being flattened into the same `try` as `H1`/`H2`!
+    struct HandlerRange {
+        catch_type: Option<String>,
+        handler_block: BlockId,
+        start_pc: u32,
+        end_pc: u32,
+        try_blocks: BTreeSet<BlockId>,
+    }
+
+    // Collect all handler blocks triggered by each try block so we know which blocks belong to
+    // catch handlers of an overlapping try.
+    let mut all_handler_entries: HashSet<BlockId> = HashSet::new();
+    for eh in &ir.exception_handlers {
+        all_handler_entries.insert(eh.handler_block);
+    }
+
+    let mut per_handler: Vec<HandlerRange> = Vec::new();
+    for eh in &ir.exception_handlers {
+        let tb_set: BTreeSet<BlockId> = eh.try_blocks.iter().copied().collect();
+        if tb_set.is_empty() {
+            continue;
+        }
+        // Check if an existing range with the exact same `(catch_type, handler_block)` should merge this row.
+        let merge_idx = per_handler.iter().position(|hr| {
+            if hr.catch_type != eh.catch_type || hr.handler_block != eh.handler_block {
+                return false;
+            }
+            // Merge if `catch_type` is `None` (catch-all / finally) OR if any block in `tb_set`
+            // overlaps `hr.try_blocks` OR starts at a handler entry OR shares a handler set!
+            if hr.catch_type.is_none() {
+                return true;
+            }
+            if !hr.try_blocks.is_disjoint(&tb_set) {
+                return true;
+            }
+            // Split try fragment (e.g. javac splitting try around early-return finally):
+            // merge if no unrelated handler entry appears strictly between them? Check same handler list below too.
+            true
+        });
+        if let Some(idx) = merge_idx {
+            per_handler[idx].start_pc = per_handler[idx].start_pc.min(eh.start_pc);
+            per_handler[idx].end_pc = per_handler[idx].end_pc.max(eh.end_pc);
+            per_handler[idx].try_blocks.extend(tb_set);
+        } else {
+            per_handler.push(HandlerRange {
+                catch_type: eh.catch_type.clone(),
+                handler_block: eh.handler_block,
+                start_pc: eh.start_pc,
+                end_pc: eh.end_pc,
+                try_blocks: tb_set,
+            });
+        }
+    }
+
+    // Step 2: Group merged handler ranges that protect the EXACT SAME block set into a `TryGroup`.
+    let mut merged: Vec<TryGroup> = Vec::new();
+    for hr in per_handler {
+        if let Some(existing) = merged.iter_mut().find(|g| g.try_blocks == hr.try_blocks) {
+            if !existing
+                .handlers
+                .iter()
+                .any(|(ct, hb)| ct == &hr.catch_type && *hb == hr.handler_block)
+            {
+                existing.handlers.push((hr.catch_type, hr.handler_block));
+            }
+        } else {
+            let id = merged.len();
+            merged.push(TryGroup {
+                id,
+                start_pc: hr.start_pc,
+                end_pc: hr.end_pc,
+                try_blocks: hr.try_blocks,
+                handlers: vec![(hr.catch_type, hr.handler_block)],
+            });
+        }
+    }
+
+    // Absorb javac's try-exit trampoline blocks: a 0-statement `Goto(C)` block placed at `end_pc`
+    // whose ONLY predecessors are inside `tg.try_blocks` (never entered from catch handlers or outside).
+    for g in &mut merged {
+        let handler_entries: HashSet<BlockId> = g.handlers.iter().map(|&(_, hb)| hb).collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut to_add = Vec::new();
+            for &tb in &g.try_blocks {
+                for &s in &ir.block(tb).succs {
+                    if g.try_blocks.contains(&s) || handler_entries.contains(&s) {
+                        continue;
+                    }
+                    let sb = ir.block(s);
+                    let empty_stmts = sb
+                        .stmts
+                        .iter()
+                        .all(|&sid| matches!(ir.stmt(sid).stmt, Stmt::Nop));
+                    let all_preds_in_try = !sb.preds.is_empty()
+                        && sb.preds.iter().all(|p| g.try_blocks.contains(p));
+                    if empty_stmts
+                        && all_preds_in_try
+                        && matches!(sb.terminator, Terminator::Goto(_))
+                        && !to_add.contains(&s)
+                    {
+                        to_add.push(s);
+                    }
+                }
+            }
+            for s in to_add {
+                g.try_blocks.insert(s);
+                changed = true;
+            }
+        }
+    }
+
+    // Step 3: If an outer `TryGroup` protects both an inner `TryGroup` AND the inner's catch
+    // handler blocks, ensure the outer's `try_blocks` transitively includes the inner catch
+    // handler's non-exiting blocks (so inner catch bodies fit strictly inside outer `scope_blocks`!).
+    let snap_groups: Vec<(BTreeSet<BlockId>, Vec<BlockId>)> = merged
+        .iter()
+        .map(|g| {
+            (
+                g.try_blocks.clone(),
+                g.handlers.iter().map(|&(_, hb)| hb).collect(),
+            )
+        })
+        .collect();
+    for g in &mut merged {
+        let own_handlers: HashSet<BlockId> = g.handlers.iter().map(|&(_, hb)| hb).collect();
+        for (inner_tb, inner_hbs) in &snap_groups {
+            if inner_tb.len() < g.try_blocks.len()
+                && inner_tb.iter().all(|b| g.try_blocks.contains(b))
+                && inner_hbs.iter().any(|hb| g.try_blocks.contains(hb))
+            {
+                for &hb in inner_hbs {
+                    if !own_handlers.contains(&hb) {
+                        g.try_blocks.insert(hb);
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = all_handler_entries;
+
+    // Deduplicate shadowed catch clauses within each TryGroup:
+    // JVM `javac` (e.g. JDK 8 try-with-resources) can emit `catch Throwable` followed by `catch any (0)`
+    // on the exact same pc range; in Java syntax a second `catch (Throwable)` is unreachable and illegal!
+    for g in &mut merged {
+        let mut seen_types: HashSet<String> = HashSet::new();
+        let mut seen_throwable = false;
+        g.handlers.retain(|(ct, _)| {
+            if seen_throwable {
+                return false;
+            }
+            match ct.as_deref() {
+                None | Some("java/lang/Throwable") => {
+                    seen_throwable = true;
+                    true
+                }
+                Some(t) => seen_types.insert(t.to_string()),
+            }
+        });
+    }
+
+    // Sort outer tries before inner tries when they share start_pc (larger block set first).
+    merged.sort_by(|a, b| {
+        a.start_pc
+            .cmp(&b.start_pc)
+            .then_with(|| b.try_blocks.len().cmp(&a.try_blocks.len()))
+            .then_with(|| b.end_pc.cmp(&a.end_pc))
+    });
+    for (i, g) in merged.iter_mut().enumerate() {
+        g.id = i;
+    }
+    merged
+}
+
+struct Structurer<'a> {
+    ir: &'a mut MethodIr,
+    ipdom: &'a [Option<BlockId>],
+    loops: &'a BTreeMap<BlockId, NaturalLoop>,
+    try_groups: &'a [TryGroup],
+    active_tries: HashSet<usize>,
+    active_loops: HashSet<BlockId>,
+    break_stack: Vec<BreakTarget>,
+    continue_stack: Vec<ContinueTarget>,
+    next_label: u32,
+    used_labels: HashSet<u32>,
+    steps: usize,
+    max_steps: usize,
+    bailed_out: bool,
+}
+
+impl<'a> Structurer<'a> {
+    fn alloc_label(&mut self) -> u32 {
+        let l = self.next_label;
+        self.next_label += 1;
+        l
+    }
+
+    fn live_block_stmts(&self, b: BlockId) -> Vec<StmtId> {
+        self.ir
+            .block(b)
+            .stmts
+            .iter()
+            .copied()
+            .filter(|&sid| !matches!(self.ir.stmt(sid).stmt, Stmt::Nop))
+            .collect()
+    }
+
+    fn edge_copy_stmts(&self, from: BlockId, to: BlockId) -> Vec<StmtId> {
+        for (succ, stmts) in &self.ir.block(from).edge_copies {
+            if *succ == to {
+                return stmts
+                    .iter()
+                    .copied()
+                    .filter(|&sid| !matches!(self.ir.stmt(sid).stmt, Stmt::Nop))
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    fn make_seq(&mut self, mut items: Vec<RegionId>) -> RegionId {
+        // Flatten nested Seqs and drop Empty regions.
+        let mut flat = Vec::with_capacity(items.len());
+        for rid in items.drain(..) {
+            match self.ir.region(rid).clone() {
+                Region::Empty => {}
+                Region::Seq(sub) => flat.extend(sub),
+                _ => flat.push(rid),
+            }
+        }
+        match flat.len() {
+            0 => self.ir.alloc_region(Region::Empty),
+            1 => flat[0],
+            _ => self.ir.alloc_region(Region::Seq(flat)),
+        }
+    }
+
+    /// Check if jumping to `target` should emit `continue` to an active loop.
+    fn match_continue(&mut self, target: BlockId) -> Option<RegionId> {
+        let pos = self
+            .continue_stack
+            .iter()
+            .rposition(|c| c.header == target)?;
+        let is_innermost = pos + 1 == self.continue_stack.len();
+        let label = if is_innermost {
+            None
+        } else {
+            let l = self.continue_stack[pos].label;
+            self.continue_stack[pos].used_labeled = true;
+            self.used_labels.insert(l);
+            Some(l)
+        };
+        Some(self.ir.alloc_region(Region::Continue(label)))
+    }
+
+    /// Check if jumping to `target` should emit `break` to an active loop/switch/labeled block.
+    fn match_break(&mut self, target: BlockId) -> Option<RegionId> {
+        let pos = self.break_stack.iter().rposition(|b| b.target == target)?;
+        let is_innermost = pos + 1 == self.break_stack.len();
+        let label = if is_innermost {
+            None
+        } else {
+            let l = self.break_stack[pos].label;
+            self.break_stack[pos].used_labeled = true;
+            self.used_labels.insert(l);
+            Some(l)
+        };
+        Some(self.ir.alloc_region(Region::Break(label)))
+    }
+
+    /// Emit edge copies on `from -> target` followed by structuring `target` (or break/continue/stop).
+    fn transition(
+        &mut self,
+        from: BlockId,
+        target: BlockId,
+        stop: &HashSet<BlockId>,
+        scope_blocks: Option<&BTreeSet<BlockId>>,
+    ) -> RegionId {
+        let copies = self.edge_copy_stmts(from, target);
+        let mut parts = Vec::new();
+        if !copies.is_empty() {
+            parts.push(self.ir.alloc_region(Region::Block { stmts: copies }));
+        }
+
+        // Check active loop/switch `continue` and `break` BEFORE `stop.contains` so exiting a
+        // loop whose exit block coincides with an outer `try`/`if` stop block ALWAYS emits `break;`!
+        if let Some(cont_r) = self.match_continue(target) {
+            parts.push(cont_r);
+            return self.make_seq(parts);
+        }
+        if let Some(brk_r) = self.match_break(target) {
+            parts.push(brk_r);
+            return self.make_seq(parts);
+        }
+        if stop.contains(&target) {
+            return self.make_seq(parts);
+        }
+        if let Some(allowed) = scope_blocks {
+            if !allowed.contains(&target) {
+                // Target exits the current scope (e.g., an inlined early-return `finally` block
+                // outside a `try` range) without hitting `stop`/break/continue: emit it cleanly!
+                let next_r = self.structure_from(target, stop, None);
+                parts.push(next_r);
+                return self.make_seq(parts);
+            }
+        }
+
+        let next_r = self.structure_from(target, stop, scope_blocks);
+        parts.push(next_r);
+        self.make_seq(parts)
+    }
+
+    fn structure_from(
+        &mut self,
+        mut curr: BlockId,
+        stop: &HashSet<BlockId>,
+        scope_blocks: Option<&BTreeSet<BlockId>>,
+    ) -> RegionId {
+        let mut seq: Vec<RegionId> = Vec::new();
+        let mut visited_linear: HashSet<BlockId> = HashSet::new();
+
+        loop {
+            if stop.contains(&curr) {
+                break;
+            }
+            if let Some(allowed) = scope_blocks {
+                if !allowed.contains(&curr) {
+                    break;
+                }
+            }
+            self.steps += 1;
+            if self.steps > self.max_steps {
+                self.bailed_out = true;
+                break;
+            }
+
+            // 1. Check if `curr` enters an inactive TryGroup!
+            // If `curr` is ALSO an inactive natural loop header, decide nesting order cleanly:
+            //   - `while (...) { try { ... } catch (...) { continue; } }` -> handler is in `lp.body`
+            //     (or `lp.body` isn't fully covered by `tg.try_blocks`) => enter LOOP first!
+            //   - `try { while (...) { ... } } catch (...) { ... }` -> entire `lp.body` is inside
+            //     `tg.try_blocks` and handlers are outside `lp.body` => enter TRY first!
+            if let Some(tg_idx) = self.find_entering_try(curr, scope_blocks) {
+                let enter_loop_first =
+                    if self.loops.contains_key(&curr) && !self.active_loops.contains(&curr) {
+                        let lp = &self.loops[&curr];
+                        let tg = &self.try_groups[tg_idx];
+                        let handler_in_loop =
+                            tg.handlers.iter().any(|&(_, hb)| lp.body.contains(&hb));
+                        handler_in_loop || !lp.body.iter().all(|b| tg.try_blocks.contains(b))
+                    } else {
+                        false
+                    };
+                if !enter_loop_first {
+                    let (try_region, next_opt) =
+                        self.structure_try_group(tg_idx, curr, stop, scope_blocks);
+                    seq.push(try_region);
+                    match next_opt {
+                        Some(next_b) if !stop.contains(&next_b) => {
+                            if let Some(cont_r) = self.match_continue(next_b) {
+                                seq.push(cont_r);
+                                break;
+                            }
+                            if let Some(brk_r) = self.match_break(next_b) {
+                                seq.push(brk_r);
+                                break;
+                            }
+                            curr = next_b;
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+
+            // 2. Check if `curr` is an inactive natural loop header!
+            if self.loops.contains_key(&curr) && !self.active_loops.contains(&curr) {
+                let (loop_region, next_opt) = self.structure_loop(curr, stop, scope_blocks);
+                seq.push(loop_region);
+                match next_opt {
+                    Some(next_b) if !stop.contains(&next_b) => {
+                        if let Some(cont_r) = self.match_continue(next_b) {
+                            seq.push(cont_r);
+                            break;
+                        }
+                        if let Some(brk_r) = self.match_break(next_b) {
+                            seq.push(brk_r);
+                            break;
+                        }
+                        curr = next_b;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+
+            // Cycle guard against unstructured back-edges
+            if !visited_linear.insert(curr) {
+                if let Some(cont_r) = self.match_continue(curr) {
+                    seq.push(cont_r);
+                } else {
+                    self.bailed_out = true;
+                }
+                break;
+            }
+
+            // 3. Emit `curr`'s straight-line statements.
+            let stmts = self.live_block_stmts(curr);
+            if !stmts.is_empty() {
+                seq.push(self.ir.alloc_region(Region::Block { stmts }));
+            }
+
+            // 4. Process `curr`'s terminator.
+            match self.ir.block(curr).terminator.clone() {
+                Terminator::Unreachable => break,
+                Terminator::Return(val) => {
+                    seq.push(self.ir.alloc_region(Region::Return(val)));
+                    break;
+                }
+                Terminator::Throw(ex) => {
+                    seq.push(self.ir.alloc_region(Region::Throw(ex)));
+                    break;
+                }
+                Terminator::Goto(target) => {
+                    let copies = self.edge_copy_stmts(curr, target);
+                    if !copies.is_empty() {
+                        seq.push(self.ir.alloc_region(Region::Block { stmts: copies }));
+                    }
+                    if let Some(cont_r) = self.match_continue(target) {
+                        seq.push(cont_r);
+                        break;
+                    }
+                    if let Some(brk_r) = self.match_break(target) {
+                        seq.push(brk_r);
+                        break;
+                    }
+                    if stop.contains(&target) {
+                        break;
+                    }
+                    if let Some(allowed) = scope_blocks {
+                        if !allowed.contains(&target) {
+                            // Target exits the current try/loop scope without hitting `stop`/break/continue
+                            // (e.g. an inlined early-return `finally` block): emit it cleanly!
+                            let next_r = self.structure_from(target, stop, None);
+                            seq.push(next_r);
+                            break;
+                        }
+                    }
+                    curr = target;
+                }
+                Terminator::CondBranch {
+                    cond,
+                    true_bb,
+                    false_bb,
+                } => {
+                    let (if_region, next_opt) =
+                        self.structure_branch(curr, cond, true_bb, false_bb, stop, scope_blocks);
+                    seq.push(if_region);
+                    match next_opt {
+                        Some(next_b) if !stop.contains(&next_b) => {
+                            if let Some(cont_r) = self.match_continue(next_b) {
+                                seq.push(cont_r);
+                                break;
+                            }
+                            if let Some(brk_r) = self.match_break(next_b) {
+                                seq.push(brk_r);
+                                break;
+                            }
+                            curr = next_b;
+                        }
+                        _ => break,
+                    }
+                }
+                Terminator::Switch {
+                    selector,
+                    cases,
+                    default_bb,
+                } => {
+                    let (sw_region, next_opt) =
+                        self.structure_switch(curr, selector, cases, default_bb, stop, scope_blocks);
+                    seq.push(sw_region);
+                    match next_opt {
+                        Some(next_b) if !stop.contains(&next_b) => {
+                            if let Some(cont_r) = self.match_continue(next_b) {
+                                seq.push(cont_r);
+                                break;
+                            }
+                            if let Some(brk_r) = self.match_break(next_b) {
+                                seq.push(brk_r);
+                                break;
+                            }
+                            curr = next_b;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+
+        self.make_seq(seq)
+    }
+
+    fn find_entering_try(
+        &self,
+        curr: BlockId,
+        scope_blocks: Option<&BTreeSet<BlockId>>,
+    ) -> Option<usize> {
+        let curr_pc = self.ir.block(curr).start_pc;
+        for tg in self.try_groups {
+            if self.active_tries.contains(&tg.id) {
+                continue;
+            }
+            if !tg.try_blocks.contains(&curr) {
+                continue;
+            }
+            // Only enter a try group at its start_pc (or earliest entry block inside it)
+            if curr_pc != tg.start_pc {
+                let min_pc = tg
+                    .try_blocks
+                    .iter()
+                    .map(|&b| self.ir.block(b).start_pc)
+                    .min()
+                    .unwrap_or(u32::MAX);
+                if curr_pc != min_pc {
+                    continue;
+                }
+            }
+            // If we are inside an enclosing scope_blocks (e.g. an outer try or loop), ensure this try
+            // fits within it. Note: inside a loop (`NaturalLoop.body`), early `return`/`throw` blocks
+            // inside a `try` cannot reach the loop back-edge and therefore aren't in `NaturalLoop.body`,
+            // so blocks outside `allowed` that strictly terminate via `return`/`throw` are permitted!
+            if let Some(allowed) = scope_blocks {
+                let fits = tg.try_blocks.iter().all(|&b| {
+                    allowed.contains(&b) || self.block_always_returns_or_throws(b, &HashSet::new())
+                });
+                if !fits {
+                    continue;
+                }
+            }
+            return Some(tg.id);
+        }
+        None
+    }
+
+    fn block_always_returns_or_throws(&self, start: BlockId, stop: &HashSet<BlockId>) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![start];
+        let mut steps = 0usize;
+        while let Some(u) = stack.pop() {
+            if !seen.insert(u) {
+                continue;
+            }
+            steps += 1;
+            if steps > 32 || stop.contains(&u) {
+                return false;
+            }
+            match &self.ir.block(u).terminator {
+                Terminator::Return(_) | Terminator::Throw(_) | Terminator::Unreachable => {}
+                Terminator::Goto(t) => stack.push(*t),
+                Terminator::CondBranch {
+                    true_bb, false_bb, ..
+                } => {
+                    stack.push(*true_bb);
+                    stack.push(*false_bb);
+                }
+                Terminator::Switch {
+                    cases, default_bb, ..
+                } => {
+                    stack.push(*default_bb);
+                    for &(_, t) in cases {
+                        stack.push(t);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn structure_try_group(
+        &mut self,
+        tg_idx: usize,
+        entry: BlockId,
+        outer_stop: &HashSet<BlockId>,
+        scope_blocks: Option<&BTreeSet<BlockId>>,
+    ) -> (RegionId, Option<BlockId>) {
+        let tg = self.try_groups[tg_idx].clone();
+        self.active_tries.insert(tg.id);
+
+        let handler_entries: HashSet<BlockId> = tg.handlers.iter().map(|&(_, hb)| hb).collect();
+
+        // Find follow block: normal exit target outside `tg.try_blocks`, not a handler, not in outer_stop/break/continue.
+        let is_outer_control = |b: BlockId| -> bool {
+            outer_stop.contains(&b)
+                || self.continue_stack.iter().any(|c| c.header == b)
+                || self.break_stack.iter().any(|bk| bk.target == b)
+        };
+
+        let mut try_exits: Vec<BlockId> = Vec::new();
+        for &tb in &tg.try_blocks {
+            for &s in &self.ir.block(tb).succs {
+                if !tg.try_blocks.contains(&s)
+                    && !handler_entries.contains(&s)
+                    && !is_outer_control(s)
+                    && scope_blocks.map_or(true, |a| a.contains(&s))
+                    && !try_exits.contains(&s)
+                {
+                    try_exits.push(s);
+                }
+            }
+        }
+
+        // Also check post-handler merge points reachable from DISTINCT catch handler blocks
+        // (deduplicating handlers that share the same handler_block, e.g. multi-catch `IOException | ClassNotFoundException`).
+        let mut unique_handler_blocks: Vec<BlockId> = Vec::new();
+        for &(_, hb) in &tg.handlers {
+            if !unique_handler_blocks.contains(&hb) {
+                unique_handler_blocks.push(hb);
+            }
+        }
+        let mut handler_reachable_counts: HashMap<BlockId, usize> = HashMap::new();
+        for &hb in &unique_handler_blocks {
+            let mut seen = HashSet::new();
+            let mut stack = vec![hb];
+            while let Some(u) = stack.pop() {
+                if !seen.insert(u) || is_outer_control(u) || tg.try_blocks.contains(&u) {
+                    continue;
+                }
+                if u != hb && !handler_entries.contains(&u) {
+                    *handler_reachable_counts.entry(u).or_insert(0) += 1;
+                }
+                for &s in &self.ir.block(u).succs {
+                    if !is_outer_control(s) && !tg.try_blocks.contains(&s) {
+                        stack.push(s);
+                    }
+                }
+            }
+        }
+
+        // Pick best follow block:
+        // 1. Prefer a try_exit that is also reached by catch handlers (classic try/catch merge!)
+        // 2. Else prefer a try_exit that does NOT solely lead to early return/throw (avoid picking
+        //    an inlined early-return `finally` block like JDK 8 try-with-resources close+return!)
+        // 3. Else earliest try_exit by start_pc
+        // 4. Else if try always returns/throws and multiple handlers converge at a common block, use that block
+        try_exits.sort_by_key(|&b| self.ir.block(b).start_pc);
+        let always_returns_or_throws = |start: BlockId| -> bool {
+            let mut seen = HashSet::new();
+            let mut stack = vec![start];
+            let mut steps = 0usize;
+            while let Some(u) = stack.pop() {
+                if !seen.insert(u) {
+                    continue;
+                }
+                steps += 1;
+                if steps > 32 || outer_stop.contains(&u) {
+                    return false;
+                }
+                match &self.ir.block(u).terminator {
+                    Terminator::Return(_) | Terminator::Throw(_) | Terminator::Unreachable => {}
+                    Terminator::Goto(t) => stack.push(*t),
+                    Terminator::CondBranch {
+                        true_bb, false_bb, ..
+                    } => {
+                        stack.push(*true_bb);
+                        stack.push(*false_bb);
+                    }
+                    Terminator::Switch {
+                        cases, default_bb, ..
+                    } => {
+                        stack.push(*default_bb);
+                        for &(_, t) in cases {
+                            stack.push(t);
+                        }
+                    }
+                }
+            }
+            true
+        };
+        let follow = try_exits
+            .iter()
+            .copied()
+            .find(|b| handler_reachable_counts.contains_key(b))
+            .or_else(|| try_exits.iter().copied().find(|&b| !always_returns_or_throws(b)))
+            .or_else(|| {
+                if unique_handler_blocks.len() >= 2 {
+                    handler_reachable_counts
+                        .iter()
+                        .filter(|&(&b, &cnt)| cnt >= 2 && !always_returns_or_throws(b))
+                        .map(|(&b, _)| b)
+                        .min_by_key(|&b| self.ir.block(b).start_pc)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| try_exits.first().copied());
+
+        let mut try_stop = outer_stop.clone();
+        if let Some(f) = follow {
+            try_stop.insert(f);
+        }
+        // Structure try body strictly within `tg.try_blocks`!
+        let try_body = self.structure_from(entry, &try_stop, Some(&tg.try_blocks));
+
+        // Structure each catch handler, stopping at `follow` (and outer_stop).
+        let mut catch_stop = outer_stop.clone();
+        if let Some(f) = follow {
+            catch_stop.insert(f);
+        }
+        let mut catches = Vec::with_capacity(tg.handlers.len());
+        for (catch_type, hb) in &tg.handlers {
+            let ex_var = self.find_handler_exception_var(*hb, catch_type.as_deref());
+            // A catch handler inside a loop that returns/throws isn't in `NaturalLoop.body`;
+            // only restrict it to `scope_blocks` when `scope_blocks` actually contains `*hb`.
+            let catch_scope = scope_blocks.filter(|a| a.contains(hb));
+            let body = self.structure_from(*hb, &catch_stop, catch_scope);
+            catches.push(CatchRegion {
+                catch_type: catch_type.clone(),
+                exception_var: ex_var,
+                body,
+            });
+        }
+
+        self.active_tries.remove(&tg.id);
+
+        let try_reg = self.ir.alloc_region(Region::TryCatch {
+            try_body,
+            catches,
+            finally_body: None,
+        });
+        (try_reg, follow)
+    }
+
+    fn find_handler_exception_var(&mut self, hb: BlockId, catch_type: Option<&str>) -> VarId {
+        let start_pc = self.ir.block(hb).start_pc;
+        // Find CaughtException value created at `hb`'s start_pc
+        for v in &self.ir.values {
+            if matches!(v.op, ValueOp::CaughtException { .. }) && v.pc == Some(start_pc) {
+                if let Some(var) = v.bound_var {
+                    return var;
+                }
+            }
+        }
+        // Fallback: check any CaughtException value referenced in hb's statements/terminator
+        let ty = catch_type
+            .map(|c| JType::Object(c.to_string()))
+            .unwrap_or_else(JType::java_lang_throwable);
+        let idx = self.ir.vars.len();
+        self.ir
+            .alloc_var(format!("ex_{idx}"), ty, VarKind::CatchException, None, false)
+    }
+
+    fn structure_loop(
+        &mut self,
+        header: BlockId,
+        outer_stop: &HashSet<BlockId>,
+        scope_blocks: Option<&BTreeSet<BlockId>>,
+    ) -> (RegionId, Option<BlockId>) {
+        let nat = self.loops[&header].clone();
+        let loop_body_set: BTreeSet<BlockId> = if let Some(allowed) = scope_blocks {
+            nat.body.intersection(allowed).copied().collect()
+        } else {
+            nat.body.clone()
+        };
+
+        // Find all normal exit targets leaving this loop body.
+        let mut exits: Vec<BlockId> = Vec::new();
+        for &b in &loop_body_set {
+            for &s in &self.ir.block(b).succs {
+                if !loop_body_set.contains(&s) && !exits.contains(&s) {
+                    exits.push(s);
+                }
+            }
+        }
+
+        let is_outer_target = |b: BlockId| -> bool {
+            outer_stop.contains(&b)
+                || self.continue_stack.iter().any(|c| c.header == b)
+                || self.break_stack.iter().any(|bk| bk.target == b)
+        };
+
+        // Pick primary exit:
+        // 1. Prefer `ipdom[header]` if it's an exit and not an outer target;
+        // 2. Else prefer a direct exit from `header` itself (the natural `while (cond)` exit!),
+        //    so an early `return` inside the loop body never steals `loop_exit`;
+        // 3. Else prefer an exit that does NOT solely return/throw (or placed after max loop pc);
+        // 4. Else earliest candidate exit by start_pc.
+        let mut candidate_exits: Vec<BlockId> = exits
+            .iter()
+            .copied()
+            .filter(|&e| !is_outer_target(e) && scope_blocks.map_or(true, |a| a.contains(&e)))
+            .collect();
+        candidate_exits.sort_by_key(|&b| self.ir.block(b).start_pc);
+
+        let header_succs = self.ir.block(header).succs.clone();
+        let max_loop_pc = loop_body_set
+            .iter()
+            .map(|&b| self.ir.block(b).start_pc)
+            .max()
+            .unwrap_or(0);
+
+        let loop_exit = self
+            .ipdom
+            .get(header.index())
+            .copied()
+            .flatten()
+            .filter(|e| candidate_exits.contains(e))
+            .or_else(|| {
+                candidate_exits
+                    .iter()
+                    .copied()
+                    .find(|e| header_succs.contains(e))
+            })
+            .or_else(|| {
+                candidate_exits
+                    .iter()
+                    .copied()
+                    .find(|&e| {
+                        self.ir.block(e).start_pc > max_loop_pc
+                            && !self.block_always_returns_or_throws(e, outer_stop)
+                    })
+            })
+            .or_else(|| {
+                candidate_exits
+                    .iter()
+                    .copied()
+                    .find(|&e| !self.block_always_returns_or_throws(e, outer_stop))
+            })
+            .or_else(|| candidate_exits.first().copied());
+
+        // Even when a loop exits ONLY directly to an `outer_stop` / out-of-scope block (e.g., a
+        // `while` loop at the end of a `try` block whose exit IS `try_follow`!), we MUST still
+        // register that exit as `break_target` so the loop emits `while (cond)` or `break;`
+        // instead of silently turning into an infinite `while (true)` loop!
+        let break_target = loop_exit.or_else(|| {
+            exits
+                .iter()
+                .copied()
+                .find(|e| outer_stop.contains(e))
+                .or_else(|| {
+                    exits
+                        .iter()
+                        .copied()
+                        .find(|e| {
+                            !self.continue_stack.iter().any(|c| c.header == *e)
+                                && !self.break_stack.iter().any(|bk| bk.target == *e)
+                        })
+                })
+        });
+
+        // Check if header can be emitted cleanly as `while (cond)`!
+        let header_stmts = self.live_block_stmts(header);
+        let while_shape = if header_stmts.is_empty() && !self.find_entering_try(header, Some(&loop_body_set)).is_some() {
+            match self.ir.block(header).terminator {
+                Terminator::CondBranch {
+                    cond,
+                    true_bb,
+                    false_bb,
+                } => {
+                    let c_true = self.edge_copy_stmts(header, true_bb);
+                    let c_false = self.edge_copy_stmts(header, false_bb);
+                    if c_true.is_empty() && c_false.is_empty() {
+                        if Some(false_bb) == break_target && loop_body_set.contains(&true_bb) {
+                            Some((cond, true_bb))
+                        } else if Some(true_bb) == break_target && loop_body_set.contains(&false_bb) {
+                            let neg = negate_condition(self.ir, cond);
+                            Some((neg, false_bb))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        // Collect secondary exits (multi-exit loops) that need enclosing LabeledBlocks.
+        // Skip exits that strictly return/throw (they are cleaner emitted inline inside the loop
+        // and may live inside an inner `try` block within the loop!).
+        let secondary_exits: Vec<BlockId> = candidate_exits
+            .iter()
+            .copied()
+            .filter(|&e| {
+                Some(e) != loop_exit && !self.block_always_returns_or_throws(e, outer_stop)
+            })
+            .collect();
+
+        let mut sec_labels: Vec<(BlockId, u32)> = Vec::new();
+        for &se in &secondary_exits {
+            let l = self.alloc_label();
+            sec_labels.push((se, l));
+            self.break_stack.push(BreakTarget {
+                target: se,
+                label: l,
+                used_labeled: false,
+            });
+        }
+
+        let loop_label = self.alloc_label();
+        self.active_loops.insert(header);
+        self.continue_stack.push(ContinueTarget {
+            header,
+            label: loop_label,
+            used_labeled: false,
+        });
+        // JLS §14.15: EVERY loop shadows bare `break;`, so ALWAYS push a break_stack frame
+        // (using a sentinel target when exitless) so breaks to enclosing loops/switches get labeled!
+        self.break_stack.push(BreakTarget {
+            target: break_target.unwrap_or(BlockId(u32::MAX)),
+            label: loop_label,
+            used_labeled: false,
+        });
+
+        // Stop set inside the loop does NOT include `break_target` or `header` — those are handled
+        // via `break_stack` / `continue_stack` so `break;` and `continue;` are emitted!
+        let mut inner_stop = outer_stop.clone();
+        if let Some(ex) = break_target {
+            inner_stop.remove(&ex);
+        }
+        inner_stop.remove(&header);
+
+        let (kind, body) = if let Some((cond, body_entry)) = while_shape {
+            let b = self.structure_from(body_entry, &inner_stop, Some(&loop_body_set));
+            (LoopKind::While { cond }, b)
+        } else {
+            let b = self.structure_from(header, &inner_stop, Some(&loop_body_set));
+            (LoopKind::Infinite, b)
+        };
+
+        // Pop loop stacks
+        self.break_stack.pop();
+        self.continue_stack.pop();
+        self.active_loops.remove(&header);
+
+        let mut result_region = self.ir.alloc_region(Region::Loop {
+            label: Some(loop_label),
+            kind,
+            body,
+        });
+
+        // Wrap secondary exits in LabeledBlocks if they were actually targeted by a break!
+        let mut active_sec_exits: Vec<(BlockId, u32)> = Vec::new();
+        for (se, l) in sec_labels.into_iter().rev() {
+            let popped = self.break_stack.pop().unwrap();
+            if popped.used_labeled || self.used_labels.contains(&l) {
+                active_sec_exits.push((se, l));
+            }
+        }
+
+        if active_sec_exits.is_empty() {
+            (result_region, loop_exit)
+        } else {
+            // If a secondary exit was jumped to from inside the loop, wrap:
+            // L_sec: { loop; <primary exit path>; } <secondary exit path>
+            let mut cur_next = loop_exit;
+            for (se, l) in active_sec_exits {
+                let mut inside = vec![result_region];
+                if let Some(prim) = cur_next {
+                    if !outer_stop.contains(&prim) {
+                        let mut prim_stop = outer_stop.clone();
+                        prim_stop.insert(se);
+                        let prim_r = self.structure_from(prim, &prim_stop, scope_blocks);
+                        inside.push(prim_r);
+                    }
+                }
+                let inner_seq = self.make_seq(inside);
+                result_region = self.ir.alloc_region(Region::LabeledBlock {
+                    label: l,
+                    body: inner_seq,
+                });
+                cur_next = Some(se);
+            }
+            (result_region, cur_next)
+        }
+    }
+
+    fn structure_branch(
+        &mut self,
+        curr: BlockId,
+        cond: ValueId,
+        true_bb: BlockId,
+        false_bb: BlockId,
+        stop: &HashSet<BlockId>,
+        scope_blocks: Option<&BTreeSet<BlockId>>,
+    ) -> (RegionId, Option<BlockId>) {
+        if true_bb == false_bb {
+            let r = self.transition(curr, true_bb, stop, scope_blocks);
+            return (r, None);
+        }
+
+        let is_break_or_continue = |b: BlockId| -> bool {
+            self.continue_stack.iter().any(|c| c.header == b)
+                || self.break_stack.iter().any(|bk| bk.target == b)
+        };
+
+        // Check immediate merge via ipdom[curr]
+        let raw_merge = self
+            .ipdom
+            .get(curr.index())
+            .copied()
+            .flatten()
+            .filter(|&m| m != curr && !stop.contains(&m) && scope_blocks.map_or(true, |a| a.contains(&m)))
+            .filter(|&m| !is_break_or_continue(m));
+
+        // Case 1: `false_bb` IS the merge point -> `if (cond) { then }` then continue at `false_bb`!
+        if Some(false_bb) == raw_merge && self.edge_copy_stmts(curr, false_bb).is_empty() {
+            let mut inner_stop = stop.clone();
+            inner_stop.insert(false_bb);
+            let then_r = self.transition(curr, true_bb, &inner_stop, scope_blocks);
+            let reg = self.ir.alloc_region(Region::If {
+                cond,
+                then_region: then_r,
+                else_region: None,
+            });
+            return (reg, Some(false_bb));
+        }
+
+        // Case 2: `true_bb` IS the merge point -> `if (!cond) { else }` then continue at `true_bb`!
+        if Some(true_bb) == raw_merge && self.edge_copy_stmts(curr, true_bb).is_empty() {
+            let mut inner_stop = stop.clone();
+            inner_stop.insert(true_bb);
+            let neg_cond = negate_condition(self.ir, cond);
+            let then_r = self.transition(curr, false_bb, &inner_stop, scope_blocks);
+            let reg = self.ir.alloc_region(Region::If {
+                cond: neg_cond,
+                then_region: then_r,
+                else_region: None,
+            });
+            return (reg, Some(true_bb));
+        }
+
+        // Case 2b: One branch directly hits `stop` (and is NOT an active loop/switch break or continue!):
+        // Wrap the OTHER branch in `if (!cond)` / `if (cond)` so hitting `stop` skips the other branch!
+        if stop.contains(&true_bb)
+            && !is_break_or_continue(true_bb)
+            && !stop.contains(&false_bb)
+            && self.edge_copy_stmts(curr, true_bb).is_empty()
+        {
+            let neg_cond = negate_condition(self.ir, cond);
+            let body_r = self.transition(curr, false_bb, stop, scope_blocks);
+            let reg = self.ir.alloc_region(Region::If {
+                cond: neg_cond,
+                then_region: body_r,
+                else_region: None,
+            });
+            return (reg, None);
+        }
+        if stop.contains(&false_bb)
+            && !is_break_or_continue(false_bb)
+            && !stop.contains(&true_bb)
+            && self.edge_copy_stmts(curr, false_bb).is_empty()
+        {
+            let body_r = self.transition(curr, true_bb, stop, scope_blocks);
+            let reg = self.ir.alloc_region(Region::If {
+                cond,
+                then_region: body_r,
+                else_region: None,
+            });
+            return (reg, None);
+        }
+
+        // Case 3: `true_bb` immediately breaks/continues, `false_bb` continues linearly -> `if (cond) { break/continue; } <false_bb>`!
+        if is_break_or_continue(true_bb) && !is_break_or_continue(false_bb) && !stop.contains(&false_bb) {
+            let then_r = self.transition(curr, true_bb, stop, scope_blocks);
+            let copies_f = self.edge_copy_stmts(curr, false_bb);
+            let mut items = vec![self.ir.alloc_region(Region::If {
+                cond,
+                then_region: then_r,
+                else_region: None,
+            })];
+            if !copies_f.is_empty() {
+                items.push(self.ir.alloc_region(Region::Block { stmts: copies_f }));
+            }
+            return (self.make_seq(items), Some(false_bb));
+        }
+
+        // Case 4: `false_bb` immediately breaks/continues, `true_bb` continues linearly -> `if (!cond) { break/continue; } <true_bb>`!
+        if is_break_or_continue(false_bb) && !is_break_or_continue(true_bb) && !stop.contains(&true_bb) {
+            let neg_cond = negate_condition(self.ir, cond);
+            let then_r = self.transition(curr, false_bb, stop, scope_blocks);
+            let copies_t = self.edge_copy_stmts(curr, true_bb);
+            let mut items = vec![self.ir.alloc_region(Region::If {
+                cond: neg_cond,
+                then_region: then_r,
+                else_region: None,
+            })];
+            if !copies_t.is_empty() {
+                items.push(self.ir.alloc_region(Region::Block { stmts: copies_t }));
+            }
+            return (self.make_seq(items), Some(true_bb));
+        }
+
+        // Case 5: Full `if (cond) { then } else { else }` merging at `raw_merge` (if any).
+        let mut inner_stop = stop.clone();
+        if let Some(m) = raw_merge {
+            inner_stop.insert(m);
+        }
+        let then_r = self.transition(curr, true_bb, &inner_stop, scope_blocks);
+        let else_r = self.transition(curr, false_bb, &inner_stop, scope_blocks);
+        let else_opt = if matches!(self.ir.region(else_r), Region::Empty) {
+            None
+        } else {
+            Some(else_r)
+        };
+        let reg = self.ir.alloc_region(Region::If {
+            cond,
+            then_region: then_r,
+            else_region: else_opt,
+        });
+        (reg, raw_merge)
+    }
+
+    fn structure_switch(
+        &mut self,
+        curr: BlockId,
+        selector: ValueId,
+        cases: Vec<(i32, BlockId)>,
+        default_bb: BlockId,
+        stop: &HashSet<BlockId>,
+        scope_blocks: Option<&BTreeSet<BlockId>>,
+    ) -> (RegionId, Option<BlockId>) {
+        let switch_follow = self
+            .ipdom
+            .get(curr.index())
+            .copied()
+            .flatten()
+            .filter(|&m| m != curr && !stop.contains(&m) && scope_blocks.map_or(true, |a| a.contains(&m)))
+            .filter(|&m| {
+                !self.continue_stack.iter().any(|c| c.header == m)
+                    && !self.break_stack.iter().any(|bk| bk.target == m)
+            });
+
+        // Group case keys by target block and sort target blocks by bytecode `start_pc`
+        // to naturally preserve JVM switch fallthrough order!
+        let mut target_keys: HashMap<BlockId, Vec<i32>> = HashMap::new();
+        for (k, tb) in cases {
+            target_keys.entry(tb).or_default().push(k);
+        }
+        target_keys.entry(default_bb).or_default();
+
+        let mut ordered_targets: Vec<BlockId> = target_keys.keys().copied().collect();
+        ordered_targets.sort_by_key(|&b| self.ir.block(b).start_pc);
+
+        // If a switch inside a `try`/`if` has cases exiting directly to a unique `stop` block
+        // (that isn't already an enclosing break/continue target), register it as THIS switch's
+        // break target so those cases emit `break;` instead of silently falling through!
+        let switch_break_target = switch_follow.or_else(|| {
+            let mut stop_hits: Vec<BlockId> = Vec::new();
+            let mut seen = HashSet::new();
+            let mut stack: Vec<BlockId> = ordered_targets.clone();
+            while let Some(u) = stack.pop() {
+                if !seen.insert(u) {
+                    continue;
+                }
+                if stop.contains(&u) {
+                    if !self.continue_stack.iter().any(|c| c.header == u)
+                        && !self.break_stack.iter().any(|bk| bk.target == u)
+                        && !stop_hits.contains(&u)
+                    {
+                        stop_hits.push(u);
+                    }
+                    continue;
+                }
+                if scope_blocks.map_or(true, |a| a.contains(&u)) {
+                    for &s in &self.ir.block(u).succs {
+                        stack.push(s);
+                    }
+                }
+            }
+            if stop_hits.len() == 1 {
+                Some(stop_hits[0])
+            } else {
+                None
+            }
+        });
+
+        // JLS §14.15: EVERY `switch` shadows bare `break;`, so ALWAYS push a break_stack frame
+        // (using sentinel `BlockId(u32::MAX)` when sharing an outer switch's follow block) so
+        // breaks targeting an enclosing switch/loop ALWAYS emit a labeled `break L_outer;`!
+        let sw_label = self.alloc_label();
+        self.break_stack.push(BreakTarget {
+            target: switch_break_target.unwrap_or(BlockId(u32::MAX)),
+            label: sw_label,
+            used_labeled: false,
+        });
+
+        // Any edge copies on `curr -> case_target` where `case_target` can be fallen into from
+        // a previous switch case MUST be hoisted BEFORE the `switch` statement (not placed inside
+        // the `case` body where fallthrough from an earlier case would wrongly re-execute them!).
+        let mut pre_switch_stmts: Vec<StmtId> = Vec::new();
+        let mut hoisted_targets: HashSet<BlockId> = HashSet::new();
+        for &tb in &ordered_targets {
+            if self.ir.block(tb).preds.iter().any(|&p| p != curr) {
+                let copies = self.edge_copy_stmts(curr, tb);
+                if !copies.is_empty() {
+                    pre_switch_stmts.extend(copies);
+                    hoisted_targets.insert(tb);
+                }
+            }
+        }
+
+        let mut case_regions: Vec<SwitchCaseRegion> = Vec::new();
+        for (i, &tb) in ordered_targets.iter().enumerate() {
+            let mut keys = target_keys.remove(&tb).unwrap_or_default();
+            keys.sort_unstable();
+            keys.dedup();
+            let is_default = tb == default_bb;
+
+            // Skip empty default that jumps directly to switch_break_target (no keys and no edge copies)
+            let edge_copies = if hoisted_targets.contains(&tb) {
+                Vec::new()
+            } else {
+                self.edge_copy_stmts(curr, tb)
+            };
+            if Some(tb) == switch_break_target && is_default && keys.is_empty() && edge_copies.is_empty() {
+                continue;
+            }
+
+            let next_case_target = ordered_targets.get(i + 1).copied();
+            let mut case_stop = stop.clone();
+            if let Some(follow) = switch_break_target {
+                // Note: do NOT put switch_break_target in case_stop so `break;` is emitted via break_stack!
+                case_stop.remove(&follow);
+            }
+            // Stop before the next switch case target in pc order so fallthrough works naturally!
+            if let Some(next_tb) = next_case_target {
+                if Some(next_tb) != switch_break_target {
+                    case_stop.insert(next_tb);
+                }
+            }
+
+            let body = if Some(tb) == switch_break_target {
+                let mut parts = Vec::new();
+                if !edge_copies.is_empty() {
+                    parts.push(self.ir.alloc_region(Region::Block { stmts: edge_copies }));
+                }
+                parts.push(self.ir.alloc_region(Region::Break(None)));
+                self.make_seq(parts)
+            } else if hoisted_targets.contains(&tb) {
+                self.structure_from(tb, &case_stop, scope_blocks)
+            } else {
+                self.transition(curr, tb, &case_stop, scope_blocks)
+            };
+
+            case_regions.push(SwitchCaseRegion {
+                keys: keys.into_iter().map(SwitchCaseKey::Int).collect(),
+                is_default,
+                body,
+            });
+        }
+
+        self.break_stack.pop();
+
+        let sw_reg = self.ir.alloc_region(Region::Switch {
+            label: Some(sw_label),
+            selector,
+            cases: case_regions,
+        });
+        let final_reg = if pre_switch_stmts.is_empty() {
+            sw_reg
+        } else {
+            let pre_blk = self.ir.alloc_region(Region::Block {
+                stmts: pre_switch_stmts,
+            });
+            self.make_seq(vec![pre_blk, sw_reg])
+        };
+        (final_reg, switch_follow)
+    }
+}
+
+/// Fallback structured state machine for irreducible CFGs (100% semantically exact).
+fn build_state_machine_region(ir: &mut MethodIr) -> RegionId {
+    let state_var = ir.alloc_var(
+        "__jprism_state".to_string(),
+        JType::Int,
+        VarKind::Temp,
+        None,
+        false,
+    );
+    let init_val = ir.alloc_value(
+        JType::Int,
+        ValueOp::Const(Literal::Int(ir.entry.0 as i32)),
+        None,
+    );
+    let init_stmt = ir.alloc_stmt(
+        Stmt::AssignVar {
+            var: state_var,
+            value: init_val,
+        },
+        None,
+    );
+    let init_block = ir.alloc_region(Region::Block {
+        stmts: vec![init_stmt],
+    });
+
+    let mut cases = Vec::new();
+    let num_blocks = ir.blocks.len();
+    for bi in 0..num_blocks {
+        let bid = BlockId(bi as u32);
+        let term = ir.block(bid).terminator.clone();
+        if matches!(term, Terminator::Unreachable) && bi != ir.entry.index() {
+            continue;
+        }
+        let mut case_parts = Vec::new();
+        let stmts: Vec<StmtId> = ir
+            .block(bid)
+            .stmts
+            .iter()
+            .copied()
+            .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+            .collect();
+        if !stmts.is_empty() {
+            case_parts.push(ir.alloc_region(Region::Block { stmts }));
+        }
+
+        let emit_jump = |ir: &mut MethodIr, from: BlockId, target: BlockId| -> RegionId {
+            let mut st = Vec::new();
+            for (s, copies) in &ir.block(from).edge_copies {
+                if *s == target {
+                    st.extend(
+                        copies
+                            .iter()
+                            .copied()
+                            .filter(|&sid| !matches!(ir.stmt(sid).stmt, Stmt::Nop)),
+                    );
+                }
+            }
+            let tv = ir.alloc_value(
+                JType::Int,
+                ValueOp::Const(Literal::Int(target.0 as i32)),
+                None,
+            );
+            st.push(ir.alloc_stmt(
+                Stmt::AssignVar {
+                    var: state_var,
+                    value: tv,
+                },
+                None,
+            ));
+            let blk = ir.alloc_region(Region::Block { stmts: st });
+            let brk = ir.alloc_region(Region::Break(None));
+            ir.alloc_region(Region::Seq(vec![blk, brk]))
+        };
+
+        match term {
+            Terminator::Unreachable => {
+                case_parts.push(ir.alloc_region(Region::Break(None)));
+            }
+            Terminator::Return(v) => {
+                case_parts.push(ir.alloc_region(Region::Return(v)));
+            }
+            Terminator::Throw(v) => {
+                case_parts.push(ir.alloc_region(Region::Throw(v)));
+            }
+            Terminator::Goto(t) => {
+                case_parts.push(emit_jump(ir, bid, t));
+            }
+            Terminator::CondBranch {
+                cond,
+                true_bb,
+                false_bb,
+            } => {
+                let t_reg = emit_jump(ir, bid, true_bb);
+                let f_reg = emit_jump(ir, bid, false_bb);
+                case_parts.push(ir.alloc_region(Region::If {
+                    cond,
+                    then_region: t_reg,
+                    else_region: Some(f_reg),
+                }));
+            }
+            Terminator::Switch {
+                selector,
+                cases: sw_cases,
+                default_bb,
+            } => {
+                let mut inner_cases = Vec::new();
+                let mut by_target: BTreeMap<BlockId, Vec<i32>> = BTreeMap::new();
+                for (k, t) in sw_cases {
+                    by_target.entry(t).or_default().push(k);
+                }
+                by_target.entry(default_bb).or_default();
+                for (t, keys) in by_target {
+                    let j = emit_jump(ir, bid, t);
+                    inner_cases.push(SwitchCaseRegion {
+                        keys: keys.into_iter().map(SwitchCaseKey::Int).collect(),
+                        is_default: t == default_bb,
+                        body: j,
+                    });
+                }
+                case_parts.push(ir.alloc_region(Region::Switch {
+                    label: None,
+                    selector,
+                    cases: inner_cases,
+                }));
+                case_parts.push(ir.alloc_region(Region::Break(None)));
+            }
+        }
+
+        let body = if case_parts.len() == 1 {
+            case_parts[0]
+        } else {
+            ir.alloc_region(Region::Seq(case_parts))
+        };
+        cases.push(SwitchCaseRegion {
+            keys: vec![SwitchCaseKey::Int(bi as i32)],
+            is_default: false,
+            body,
+        });
+    }
+
+    let sel = ir.alloc_value(JType::Int, ValueOp::Var(state_var), None);
+    let sw = ir.alloc_region(Region::Switch {
+        label: None,
+        selector: sel,
+        cases,
+    });
+    let lp = ir.alloc_region(Region::Loop {
+        label: None,
+        kind: LoopKind::Infinite,
+        body: sw,
+    });
+    ir.alloc_region(Region::Seq(vec![init_block, lp]))
+}
+
+fn strip_unused_labels(ir: &mut MethodIr, rid: RegionId, used: &HashSet<u32>) {
+    let reg = ir.region(rid).clone();
+    match reg {
+        Region::Empty | Region::Block { .. } | Region::Break(_) | Region::Continue(_) | Region::Return(_) | Region::Throw(_) => {}
+        Region::Seq(items) => {
+            for r in items {
+                strip_unused_labels(ir, r, used);
+            }
+        }
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            strip_unused_labels(ir, then_region, used);
+            if let Some(e) = else_region {
+                strip_unused_labels(ir, e, used);
+            }
+        }
+        Region::Loop { label, body, .. } => {
+            if let Some(l) = label {
+                if !used.contains(&l) {
+                    if let Region::Loop { label: ref mut lb, .. } = ir.region_mut(rid) {
+                        *lb = None;
+                    }
+                }
+            }
+            strip_unused_labels(ir, body, used);
+        }
+        Region::Switch { label, cases, .. } => {
+            if let Some(l) = label {
+                if !used.contains(&l) {
+                    if let Region::Switch { label: ref mut lb, .. } = ir.region_mut(rid) {
+                        *lb = None;
+                    }
+                }
+            }
+            for c in cases {
+                strip_unused_labels(ir, c.body, used);
+            }
+        }
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        }
+        | Region::TryWithResources {
+            try_body,
+            catches,
+            finally_body,
+            ..
+        } => {
+            strip_unused_labels(ir, try_body, used);
+            for c in catches {
+                strip_unused_labels(ir, c.body, used);
+            }
+            if let Some(f) = finally_body {
+                strip_unused_labels(ir, f, used);
+            }
+        }
+        Region::Synchronized { body, .. } | Region::LabeledBlock { body, .. } => {
+            strip_unused_labels(ir, body, used);
+        }
+    }
+}
+
+/// Recover `synchronized (monitor) { body }` from `MonitorEnter(m); try { ... MonitorExit(m) } catch (Throwable e) { MonitorExit(m); throw e; }`.
+fn recover_synchronized_regions(ir: &mut MethodIr, rid: RegionId) -> RegionId {
+    let reg = ir.region(rid).clone();
+    match reg {
+        Region::Seq(items) => {
+            let mapped: Vec<RegionId> = items
+                .into_iter()
+                .map(|r| recover_synchronized_regions(ir, r))
+                .collect();
+            let mut out = Vec::with_capacity(mapped.len());
+            let mut i = 0;
+            while i < mapped.len() {
+                if i + 1 < mapped.len() {
+                    if let Some((before_opt, sync_reg)) =
+                        try_match_synchronized(ir, mapped[i], mapped[i + 1])
+                    {
+                        if let Some(b) = before_opt {
+                            out.push(b);
+                        }
+                        out.push(sync_reg);
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.push(mapped[i]);
+                i += 1;
+            }
+            match out.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => out[0],
+                _ => ir.alloc_region(Region::Seq(out)),
+            }
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = recover_synchronized_regions(ir, then_region);
+            let e = else_region.map(|er| recover_synchronized_regions(ir, er));
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Loop { label, kind, body } => {
+            let b = recover_synchronized_regions(ir, body);
+            ir.alloc_region(Region::Loop {
+                label,
+                kind,
+                body: b,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = recover_synchronized_regions(ir, c.body);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::TryCatch {
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = recover_synchronized_regions(ir, try_body);
+            for c in &mut catches {
+                c.body = recover_synchronized_regions(ir, c.body);
+            }
+            let fb = finally_body.map(|f| recover_synchronized_regions(ir, f));
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = recover_synchronized_regions(ir, body);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        Region::Synchronized { monitor, body } => {
+            let b = recover_synchronized_regions(ir, body);
+            ir.alloc_region(Region::Synchronized { monitor, body: b })
+        }
+        _ => rid,
+    }
+}
+
+fn try_match_synchronized(
+    ir: &mut MethodIr,
+    first: RegionId,
+    second: RegionId,
+) -> Option<(Option<RegionId>, RegionId)> {
+    let Region::Block { stmts } = ir.region(first).clone() else {
+        return None;
+    };
+    let last_sid = *stmts.last()?;
+    let Stmt::MonitorEnter(monitor) = ir.stmt(last_sid).stmt else {
+        return None;
+    };
+    let Region::TryCatch {
+        try_body,
+        catches,
+        finally_body: None,
+    } = ir.region(second).clone()
+    else {
+        return None;
+    };
+    if catches.len() != 1 || catches[0].catch_type.is_some() {
+        return None;
+    }
+    // Check that the single catch-all clause does MonitorExit + Throw
+    if !region_contains_monitorexit(ir, catches[0].body) {
+        return None;
+    }
+
+    // Strip all MonitorExit statements matching this monitor inside `try_body`.
+    let clean_body = strip_monitorexits(ir, try_body);
+    let before = if stmts.len() > 1 {
+        Some(ir.alloc_region(Region::Block {
+            stmts: stmts[..stmts.len() - 1].to_vec(),
+        }))
+    } else {
+        None
+    };
+    let sync_r = ir.alloc_region(Region::Synchronized {
+        monitor,
+        body: clean_body,
+    });
+    Some((before, sync_r))
+}
+
+fn region_contains_monitorexit(ir: &MethodIr, rid: RegionId) -> bool {
+    match ir.region(rid) {
+        Region::Block { stmts } => stmts
+            .iter()
+            .any(|&s| matches!(ir.stmt(s).stmt, Stmt::MonitorExit(_))),
+        Region::Seq(items) => items.iter().any(|&r| region_contains_monitorexit(ir, r)),
+        _ => false,
+    }
+}
+
+fn strip_monitorexits(ir: &mut MethodIr, rid: RegionId) -> RegionId {
+    let reg = ir.region(rid).clone();
+    match reg {
+        Region::Block { stmts } => {
+            let kept: Vec<StmtId> = stmts
+                .into_iter()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::MonitorExit(_)))
+                .collect();
+            if kept.is_empty() {
+                ir.alloc_region(Region::Empty)
+            } else {
+                ir.alloc_region(Region::Block { stmts: kept })
+            }
+        }
+        Region::Seq(items) => {
+            let mut mapped = Vec::with_capacity(items.len());
+            for r in items {
+                let nr = strip_monitorexits(ir, r);
+                if !matches!(ir.region(nr), Region::Empty) {
+                    mapped.push(nr);
+                }
+            }
+            match mapped.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => mapped[0],
+                _ => ir.alloc_region(Region::Seq(mapped)),
+            }
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = strip_monitorexits(ir, then_region);
+            let e = else_region.map(|er| strip_monitorexits(ir, er));
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Loop { label, kind, body } => {
+            let b = strip_monitorexits(ir, body);
+            ir.alloc_region(Region::Loop {
+                label,
+                kind,
+                body: b,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = strip_monitorexits(ir, c.body);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::TryCatch {
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = strip_monitorexits(ir, try_body);
+            for c in &mut catches {
+                c.body = strip_monitorexits(ir, c.body);
+            }
+            let fb = finally_body.map(|f| strip_monitorexits(ir, f));
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = strip_monitorexits(ir, body);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        _ => rid,
+    }
+}
+
+/// Strip redundant trailing `continue;` at the very end of loop bodies so `for` and `do-while` recovery fires cleanly.
+fn strip_trailing_loop_continues(ir: &mut MethodIr, rid: RegionId) -> RegionId {
+    let reg = ir.region(rid).clone();
+    match reg {
+        Region::Loop { label, kind, body } => {
+            let b = strip_trailing_loop_continues(ir, body);
+            let cleaned = strip_tail_continue(ir, b, label);
+            ir.alloc_region(Region::Loop {
+                label,
+                kind,
+                body: cleaned,
+            })
+        }
+        Region::Seq(items) => {
+            let mapped = items
+                .into_iter()
+                .map(|r| strip_trailing_loop_continues(ir, r))
+                .collect();
+            ir.alloc_region(Region::Seq(mapped))
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = strip_trailing_loop_continues(ir, then_region);
+            let e = else_region.map(|er| strip_trailing_loop_continues(ir, er));
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = strip_trailing_loop_continues(ir, c.body);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::TryCatch {
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = strip_trailing_loop_continues(ir, try_body);
+            for c in &mut catches {
+                c.body = strip_trailing_loop_continues(ir, c.body);
+            }
+            let fb = finally_body.map(|f| strip_trailing_loop_continues(ir, f));
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::Synchronized { monitor, body } => {
+            let b = strip_trailing_loop_continues(ir, body);
+            ir.alloc_region(Region::Synchronized { monitor, body: b })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = strip_trailing_loop_continues(ir, body);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        _ => rid,
+    }
+}
+
+fn strip_tail_continue(ir: &mut MethodIr, rid: RegionId, loop_label: Option<u32>) -> RegionId {
+    match ir.region(rid).clone() {
+        Region::Continue(None) => ir.alloc_region(Region::Empty),
+        Region::Continue(Some(l)) if loop_label == Some(l) => ir.alloc_region(Region::Empty),
+        Region::Seq(mut items) => {
+            if let Some(last) = items.pop() {
+                let new_last = strip_tail_continue(ir, last, loop_label);
+                if !matches!(ir.region(new_last), Region::Empty) {
+                    items.push(new_last);
+                }
+            }
+            match items.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => items[0],
+                _ => ir.alloc_region(Region::Seq(items)),
+            }
+        }
+        _ => rid,
+    }
+}
+
+/// Recover idiomatic `for (init; cond; update)` and `do { ... } while (cond)` loops from Region AST.
+fn recover_for_and_dowhile_loops(ir: &mut MethodIr, rid: RegionId) -> RegionId {
+    let reg = ir.region(rid).clone();
+    match reg {
+        Region::Seq(items) => {
+            let mapped: Vec<RegionId> = items
+                .into_iter()
+                .map(|r| recover_for_and_dowhile_loops(ir, r))
+                .collect();
+            let mut out = Vec::with_capacity(mapped.len());
+            let mut i = 0;
+            while i < mapped.len() {
+                if i + 1 < mapped.len() {
+                    if let Some((prefix_opt, for_reg)) =
+                        try_fuse_for_loop(ir, mapped[i], mapped[i + 1])
+                    {
+                        if let Some(p) = prefix_opt {
+                            out.push(p);
+                        }
+                        out.push(for_reg);
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.push(mapped[i]);
+                i += 1;
+            }
+            match out.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => out[0],
+                _ => ir.alloc_region(Region::Seq(out)),
+            }
+        }
+        Region::Loop { label, kind, body } => {
+            let body = recover_for_and_dowhile_loops(ir, body);
+            // Try converting `while (true) { stmts...; if (cond) break; }` (with no continue targeting this loop)
+            // into `do { stmts...; } while (!cond);`.
+            if matches!(kind, LoopKind::Infinite) && !has_continue_targeting(ir, body, label, true) {
+                if let Some((trimmed, break_cond)) = extract_trailing_cond_break(ir, body, label) {
+                    let keep_cond = negate_condition(ir, break_cond);
+                    return ir.alloc_region(Region::Loop {
+                        label,
+                        kind: LoopKind::DoWhile { cond: keep_cond },
+                        body: trimmed,
+                    });
+                }
+            }
+            ir.alloc_region(Region::Loop { label, kind, body })
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = recover_for_and_dowhile_loops(ir, then_region);
+            let e = else_region.map(|er| recover_for_and_dowhile_loops(ir, er));
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = recover_for_and_dowhile_loops(ir, c.body);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::TryCatch {
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = recover_for_and_dowhile_loops(ir, try_body);
+            for c in &mut catches {
+                c.body = recover_for_and_dowhile_loops(ir, c.body);
+            }
+            let fb = finally_body.map(|f| recover_for_and_dowhile_loops(ir, f));
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::Synchronized { monitor, body } => {
+            let b = recover_for_and_dowhile_loops(ir, body);
+            ir.alloc_region(Region::Synchronized { monitor, body: b })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = recover_for_and_dowhile_loops(ir, body);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        _ => rid,
+    }
+}
+
+fn try_fuse_for_loop(
+    ir: &mut MethodIr,
+    prev: RegionId,
+    loop_rid: RegionId,
+) -> Option<(Option<RegionId>, RegionId)> {
+    let Region::Block { stmts: prev_stmts } = ir.region(prev).clone() else {
+        return None;
+    };
+    let init_sid = *prev_stmts.last()?;
+    let Stmt::AssignVar { var: iv, .. } = ir.stmt(init_sid).stmt else {
+        return None;
+    };
+    let Region::Loop {
+        label,
+        kind: LoopKind::While { cond },
+        body,
+    } = ir.region(loop_rid).clone()
+    else {
+        return None;
+    };
+    if has_continue_targeting(ir, body, label, true) {
+        return None;
+    }
+    let (trimmed_body, update_sid) = extract_trailing_var_update(ir, body, iv)?;
+
+    let prefix = if prev_stmts.len() > 1 {
+        Some(ir.alloc_region(Region::Block {
+            stmts: prev_stmts[..prev_stmts.len() - 1].to_vec(),
+        }))
+    } else {
+        None
+    };
+    let for_reg = ir.alloc_region(Region::Loop {
+        label,
+        kind: LoopKind::For {
+            init: Some(init_sid),
+            cond,
+            update: Some(update_sid),
+        },
+        body: trimmed_body,
+    });
+    Some((prefix, for_reg))
+}
+
+fn extract_trailing_var_update(
+    ir: &mut MethodIr,
+    body: RegionId,
+    target_var: VarId,
+) -> Option<(RegionId, StmtId)> {
+    let is_update = |sid: StmtId, ir: &MethodIr| -> bool {
+        match ir.stmt(sid).stmt {
+            Stmt::IncDec { var, .. } | Stmt::CompoundAssign { var, .. } => var == target_var,
+            Stmt::AssignVar { var, .. } => var == target_var,
+            _ => false,
+        }
+    };
+
+    match ir.region(body).clone() {
+        Region::Block { mut stmts } => {
+            let last = *stmts.last()?;
+            if is_update(last, ir) {
+                stmts.pop();
+                let new_body = if stmts.is_empty() {
+                    ir.alloc_region(Region::Empty)
+                } else {
+                    ir.alloc_region(Region::Block { stmts })
+                };
+                Some((new_body, last))
+            } else {
+                None
+            }
+        }
+        Region::Seq(mut items) => {
+            let last_r = *items.last()?;
+            let (new_last, upd) = extract_trailing_var_update(ir, last_r, target_var)?;
+            items.pop();
+            if !matches!(ir.region(new_last), Region::Empty) {
+                items.push(new_last);
+            }
+            let new_body = match items.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => items[0],
+                _ => ir.alloc_region(Region::Seq(items)),
+            };
+            Some((new_body, upd))
+        }
+        _ => None,
+    }
+}
+
+fn extract_trailing_cond_break(
+    ir: &mut MethodIr,
+    body: RegionId,
+    loop_label: Option<u32>,
+) -> Option<(RegionId, ValueId)> {
+    let Region::Seq(mut items) = ir.region(body).clone() else {
+        return None;
+    };
+    if items.len() < 2 {
+        return None;
+    }
+    let last = *items.last()?;
+    let Region::If {
+        cond,
+        then_region,
+        else_region: None,
+    } = ir.region(last).clone()
+    else {
+        return None;
+    };
+    let is_matching_break = match ir.region(then_region) {
+        Region::Break(None) => true,
+        Region::Break(Some(l)) => loop_label == Some(*l),
+        _ => false,
+    };
+    if !is_matching_break {
+        return None;
+    }
+    items.pop();
+    let trimmed = if items.len() == 1 {
+        items[0]
+    } else {
+        ir.alloc_region(Region::Seq(items))
+    };
+    Some((trimmed, cond))
+}
+
+/// Recover enhanced `for (T elem : array)` and `for (T elem : iterable)` loops from Region AST.
+fn recover_foreach_loops(ir: &mut MethodIr, root: RegionId) -> RegionId {
+    let mut total_var_counts: HashMap<VarId, usize> = HashMap::new();
+    count_region_var_mentions(ir, root, &mut total_var_counts);
+    recover_foreach_in(ir, root, &total_var_counts)
+}
+
+fn recover_foreach_in(
+    ir: &mut MethodIr,
+    rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> RegionId {
+    let reg = ir.region(rid).clone();
+    match reg {
+        Region::Seq(items) => {
+            let mapped: Vec<RegionId> = items
+                .into_iter()
+                .map(|r| recover_foreach_in(ir, r, total_counts))
+                .collect();
+            let mut out = Vec::with_capacity(mapped.len());
+            let mut i = 0;
+            while i < mapped.len() {
+                // 1. Two-region match: preceding `Region::Block` + `Region::Loop`
+                //    (javac array `arr = expr; len = arr.length; for (...)` OR iterable `it = col.iterator(); while (it.hasNext())`)
+                if i + 1 < mapped.len() {
+                    if let Some((prefix_opt, fe_reg)) =
+                        try_fuse_foreach_with_prefix(ir, mapped[i], mapped[i + 1], total_counts)
+                    {
+                        if let Some(p) = prefix_opt {
+                            out.push(p);
+                        }
+                        out.push(fe_reg);
+                        i += 2;
+                        continue;
+                    }
+                }
+                // 2. Standalone direct array loop: `for (int i = 0; i < arr.length; i++) { T e = arr[i]; ... }`
+                if let Some(fe_reg) = try_match_direct_array_foreach(ir, mapped[i], total_counts) {
+                    out.push(fe_reg);
+                    i += 1;
+                    continue;
+                }
+                out.push(mapped[i]);
+                i += 1;
+            }
+            match out.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => out[0],
+                _ => ir.alloc_region(Region::Seq(out)),
+            }
+        }
+        Region::Loop { label, kind, body } => {
+            let new_body = recover_foreach_in(ir, body, total_counts);
+            let rebuilt = ir.alloc_region(Region::Loop {
+                label,
+                kind,
+                body: new_body,
+            });
+            try_match_direct_array_foreach(ir, rebuilt, total_counts).unwrap_or(rebuilt)
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = recover_foreach_in(ir, then_region, total_counts);
+            let e = else_region.map(|er| recover_foreach_in(ir, er, total_counts));
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = recover_foreach_in(ir, c.body, total_counts);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::TryCatch {
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = recover_foreach_in(ir, try_body, total_counts);
+            for c in &mut catches {
+                c.body = recover_foreach_in(ir, c.body, total_counts);
+            }
+            let fb = finally_body.map(|f| recover_foreach_in(ir, f, total_counts));
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::Synchronized { monitor, body } => {
+            let b = recover_foreach_in(ir, body, total_counts);
+            ir.alloc_region(Region::Synchronized { monitor, body: b })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = recover_foreach_in(ir, body, total_counts);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        _ => rid,
+    }
+}
+
+fn try_fuse_foreach_with_prefix(
+    ir: &mut MethodIr,
+    prev: RegionId,
+    loop_rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> Option<(Option<RegionId>, RegionId)> {
+    let Region::Block { stmts: prev_stmts } = ir.region(prev).clone() else {
+        return None;
+    };
+    if prev_stmts.is_empty() {
+        return None;
+    }
+
+    // Try Pattern A: Array for-each (`[arr = expr;] len = arr.length; for (i = 0; i < len; i++) { e = arr[i]; ... }`)
+    if let Some(res) = try_match_prefixed_array_foreach(ir, &prev_stmts, loop_rid, total_counts) {
+        return Some(res);
+    }
+
+    // Try Pattern B: Iterable for-each (`it = col.iterator(); while (it.hasNext()) { e = (T) it.next(); ... }`)
+    if let Some(res) = try_match_iterable_foreach(ir, &prev_stmts, loop_rid, total_counts) {
+        return Some(res);
+    }
+
+    None
+}
+
+fn try_match_prefixed_array_foreach(
+    ir: &mut MethodIr,
+    prev_stmts: &[StmtId],
+    loop_rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> Option<(Option<RegionId>, RegionId)> {
+    let Region::Loop {
+        label,
+        kind:
+            LoopKind::For {
+                init: Some(init_sid),
+                cond,
+                update: Some(upd_sid),
+            },
+        body,
+    } = ir.region(loop_rid).clone()
+    else {
+        return None;
+    };
+
+    // init: `idx = 0`, update: `idx++`
+    let Stmt::AssignVar {
+        var: idx_var,
+        value: init_v,
+    } = ir.stmt(init_sid).stmt
+    else {
+        return None;
+    };
+    if ir.var(idx_var).ty != JType::Int
+        || !matches!(ir.val(init_v).op, ValueOp::Const(Literal::Int(0)))
+        || !matches!(ir.stmt(upd_sid).stmt, Stmt::IncDec { var, delta: 1 } if var == idx_var)
+    {
+        return None;
+    }
+
+    // cond: `idx < len_var`
+    let ValueOp::Binary {
+        op: crate::ir::BinOp::Lt,
+        lhs,
+        rhs,
+    } = ir.val(cond).op
+    else {
+        return None;
+    };
+    if !val_is_var(ir, lhs, idx_var) {
+        return None;
+    }
+    let len_var = val_as_var(ir, rhs)?;
+    if len_var == idx_var || !matches!(ir.var(len_var).kind, VarKind::Local | VarKind::Temp) {
+        return None;
+    }
+
+    // Last stmt of `prev`: `len_var = arr_ref.length`
+    let len_sid = *prev_stmts.last()?;
+    let Stmt::AssignVar {
+        var: lv,
+        value: len_val,
+    } = ir.stmt(len_sid).stmt
+    else {
+        return None;
+    };
+    if lv != len_var {
+        return None;
+    }
+    let ValueOp::ArrayLength { array: arr_ref } = ir.val(len_val).op else {
+        return None;
+    };
+
+    // First stmt of `body`: `elem_var = arr[idx]`
+    let (elem_sid, rest_body) = extract_leading_stmt(ir, body)?;
+    let Stmt::AssignVar {
+        var: elem_var,
+        value: load_val,
+    } = ir.stmt(elem_sid).stmt
+    else {
+        return None;
+    };
+    if elem_var == idx_var
+        || elem_var == len_var
+        || !matches!(ir.var(elem_var).kind, VarKind::Local | VarKind::Temp)
+    {
+        return None;
+    }
+    let ValueOp::ArrayLoad {
+        array: load_arr,
+        index: load_idx,
+        ..
+    } = ir.val(load_val).op
+    else {
+        return None;
+    };
+    if !val_is_var(ir, load_idx, idx_var) {
+        return None;
+    }
+
+    // `arr_ref` and `load_arr` must refer to the same array variable `arr_v`
+    let arr_v = val_as_var(ir, arr_ref)?;
+    if !val_is_var(ir, load_arr, arr_v) || arr_v == idx_var || arr_v == len_var || arr_v == elem_var
+    {
+        return None;
+    }
+
+    // Check if stmt immediately preceding `len_sid` is a temp `arr_v = arr_expr`!
+    let mut consumed_count = 1usize;
+    let mut consumed_arr_var: Option<VarId> = None;
+    let mut iterable_val = arr_ref;
+    if prev_stmts.len() >= 2 && matches!(ir.var(arr_v).kind, VarKind::Local | VarKind::Temp) {
+        let arr_sid = prev_stmts[prev_stmts.len() - 2];
+        if let Stmt::AssignVar {
+            var: av,
+            value: av_expr,
+        } = ir.stmt(arr_sid).stmt
+        {
+            if av == arr_v
+                && !matches!(
+                    ir.val(av_expr).op,
+                    ValueOp::Phi { .. } | ValueOp::CaughtException { .. } | ValueOp::New { .. }
+                )
+                && (ir.val(av_expr).bound_var.is_none() || ir.val(av_expr).bound_var == Some(arr_v))
+                && matches!(ir.val(av_expr).ty, JType::Array { .. })
+            {
+                let mut arr_local = HashMap::new();
+                count_stmt_var_mentions(ir, arr_sid, &mut arr_local);
+                count_stmt_var_mentions(ir, len_sid, &mut arr_local);
+                count_region_var_mentions(ir, loop_rid, &mut arr_local);
+                let mut arr_in_rest = HashMap::new();
+                count_region_var_mentions(ir, rest_body, &mut arr_in_rest);
+                if arr_in_rest.get(&arr_v).copied().unwrap_or(0) == 0
+                    && arr_local.get(&arr_v).copied().unwrap_or(0)
+                        == total_counts.get(&arr_v).copied().unwrap_or(0)
+                {
+                    consumed_count = 2;
+                    consumed_arr_var = Some(arr_v);
+                    iterable_val = av_expr;
+                }
+            }
+        }
+    }
+
+    // Verify exact array component type compatibility
+    let arr_ty = ir.val(iterable_val).ty.clone();
+    let comp_ty = arr_ty.array_component()?;
+    let elem_ty = ir.var(elem_var).ty.clone();
+    if comp_ty != elem_ty && !(comp_ty.is_reference() && elem_ty == JType::java_lang_object()) {
+        return None;
+    }
+
+    // Verify liveness / isolation: `idx_var` and `len_var` unused in `rest_body` and outside;
+    // `elem_var` unused outside `loop_rid`!
+    let mut rest_counts = HashMap::new();
+    count_region_var_mentions(ir, rest_body, &mut rest_counts);
+    if rest_counts.get(&idx_var).copied().unwrap_or(0) != 0
+        || rest_counts.get(&len_var).copied().unwrap_or(0) != 0
+    {
+        return None;
+    }
+
+    let mut local_counts = HashMap::new();
+    for &sid in &prev_stmts[prev_stmts.len() - consumed_count..] {
+        count_stmt_var_mentions(ir, sid, &mut local_counts);
+    }
+    count_region_var_mentions(ir, loop_rid, &mut local_counts);
+
+    if local_counts.get(&idx_var).copied().unwrap_or(0)
+        != total_counts.get(&idx_var).copied().unwrap_or(0)
+        || local_counts.get(&len_var).copied().unwrap_or(0)
+            != total_counts.get(&len_var).copied().unwrap_or(0)
+    {
+        return None;
+    }
+
+    let mut loop_only_counts = HashMap::new();
+    count_region_var_mentions(ir, loop_rid, &mut loop_only_counts);
+    if loop_only_counts.get(&elem_var).copied().unwrap_or(0)
+        != total_counts.get(&elem_var).copied().unwrap_or(0)
+    {
+        return None;
+    }
+
+    // If `arr_v` was NOT a consumed temp, make sure `arr_v` is not overwritten inside `rest_body`
+    if consumed_arr_var.is_none() && region_writes_var(ir, rest_body, arr_v) {
+        return None;
+    }
+
+    // Detach `bound_var` if `iterable_val` was bound to the now-eliminated `arr_v` temp!
+    if let Some(av) = consumed_arr_var {
+        if ir.val(iterable_val).bound_var == Some(av) {
+            ir.val_mut(iterable_val).bound_var = None;
+        }
+    }
+
+    let prefix = if prev_stmts.len() > consumed_count {
+        Some(ir.alloc_region(Region::Block {
+            stmts: prev_stmts[..prev_stmts.len() - consumed_count].to_vec(),
+        }))
+    } else {
+        None
+    };
+    let fe_reg = ir.alloc_region(Region::Loop {
+        label,
+        kind: LoopKind::ForEach {
+            elem_var,
+            iterable: iterable_val,
+            iter_var: None,
+        },
+        body: rest_body,
+    });
+    Some((prefix, fe_reg))
+}
+
+fn try_match_direct_array_foreach(
+    ir: &mut MethodIr,
+    loop_rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> Option<RegionId> {
+    let Region::Loop {
+        label,
+        kind:
+            LoopKind::For {
+                init: Some(init_sid),
+                cond,
+                update: Some(upd_sid),
+            },
+        body,
+    } = ir.region(loop_rid).clone()
+    else {
+        return None;
+    };
+
+    let Stmt::AssignVar {
+        var: idx_var,
+        value: init_v,
+    } = ir.stmt(init_sid).stmt
+    else {
+        return None;
+    };
+    if ir.var(idx_var).ty != JType::Int
+        || !matches!(ir.val(init_v).op, ValueOp::Const(Literal::Int(0)))
+        || !matches!(ir.stmt(upd_sid).stmt, Stmt::IncDec { var, delta: 1 } if var == idx_var)
+    {
+        return None;
+    }
+
+    let ValueOp::Binary {
+        op: crate::ir::BinOp::Lt,
+        lhs,
+        rhs,
+    } = ir.val(cond).op
+    else {
+        return None;
+    };
+    if !val_is_var(ir, lhs, idx_var) || ir.val(rhs).bound_var.is_some() {
+        return None;
+    }
+    let ValueOp::ArrayLength { array: arr_ref } = ir.val(rhs).op else {
+        return None;
+    };
+    let arr_v = val_as_var(ir, arr_ref)?;
+    if arr_v == idx_var {
+        return None;
+    }
+
+    let (elem_sid, rest_body) = extract_leading_stmt(ir, body)?;
+    let Stmt::AssignVar {
+        var: elem_var,
+        value: load_val,
+    } = ir.stmt(elem_sid).stmt
+    else {
+        return None;
+    };
+    if elem_var == idx_var
+        || elem_var == arr_v
+        || !matches!(ir.var(elem_var).kind, VarKind::Local | VarKind::Temp)
+    {
+        return None;
+    }
+    let ValueOp::ArrayLoad {
+        array: load_arr,
+        index: load_idx,
+        ..
+    } = ir.val(load_val).op
+    else {
+        return None;
+    };
+    if !val_is_var(ir, load_idx, idx_var) || !val_is_var(ir, load_arr, arr_v) {
+        return None;
+    }
+
+    let arr_ty = ir.val(arr_ref).ty.clone();
+    let comp_ty = arr_ty.array_component()?;
+    let elem_ty = ir.var(elem_var).ty.clone();
+    if comp_ty != elem_ty && !(comp_ty.is_reference() && elem_ty == JType::java_lang_object()) {
+        return None;
+    }
+
+    let mut rest_counts = HashMap::new();
+    count_region_var_mentions(ir, rest_body, &mut rest_counts);
+    if rest_counts.get(&idx_var).copied().unwrap_or(0) != 0
+        || region_writes_var(ir, rest_body, arr_v)
+    {
+        return None;
+    }
+
+    let mut loop_counts = HashMap::new();
+    count_region_var_mentions(ir, loop_rid, &mut loop_counts);
+    if loop_counts.get(&idx_var).copied().unwrap_or(0)
+        != total_counts.get(&idx_var).copied().unwrap_or(0)
+        || loop_counts.get(&elem_var).copied().unwrap_or(0)
+            != total_counts.get(&elem_var).copied().unwrap_or(0)
+    {
+        return None;
+    }
+
+    Some(ir.alloc_region(Region::Loop {
+        label,
+        kind: LoopKind::ForEach {
+            elem_var,
+            iterable: arr_ref,
+            iter_var: None,
+        },
+        body: rest_body,
+    }))
+}
+
+fn try_match_iterable_foreach(
+    ir: &mut MethodIr,
+    prev_stmts: &[StmtId],
+    loop_rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> Option<(Option<RegionId>, RegionId)> {
+    let Region::Loop {
+        label,
+        kind: LoopKind::While { cond },
+        body,
+    } = ir.region(loop_rid).clone()
+    else {
+        return None;
+    };
+
+    // cond: `iter_var.hasNext()`
+    if ir.val(cond).bound_var.is_some() {
+        return None;
+    }
+    let ValueOp::Invoke {
+        owner: hn_owner,
+        name: hn_name,
+        receiver: Some(hn_recv),
+        args: hn_args,
+        ..
+    } = &ir.val(cond).op
+    else {
+        return None;
+    };
+    if hn_name != "hasNext"
+        || !hn_args.is_empty()
+        || (hn_owner != "java/util/Iterator" && hn_owner != "java/util/ListIterator")
+    {
+        return None;
+    }
+    let iter_var = val_as_var(ir, *hn_recv)?;
+    if !matches!(ir.var(iter_var).kind, VarKind::Local | VarKind::Temp) {
+        return None;
+    }
+
+    // Last stmt of `prev`: `iter_var = iterable.iterator()`
+    let it_sid = *prev_stmts.last()?;
+    let Stmt::AssignVar {
+        var: iv,
+        value: it_val,
+    } = ir.stmt(it_sid).stmt
+    else {
+        return None;
+    };
+    if iv != iter_var {
+        return None;
+    }
+    let ValueOp::Invoke {
+        name: it_name,
+        receiver: Some(iterable_val),
+        args: it_args,
+        ret_type: it_ret,
+        ..
+    } = &ir.val(it_val).op
+    else {
+        return None;
+    };
+    if it_name != "iterator"
+        || !it_args.is_empty()
+        || !matches!(it_ret, JType::Object(c) if c == "java/util/Iterator")
+    {
+        return None;
+    }
+    let iterable_val = *iterable_val;
+    if !matches!(&ir.val(iterable_val).ty, JType::Object(c) if c != "java/lang/Object") {
+        return None;
+    }
+
+    // First stmt of `body`: `elem_var = (T) iter_var.next()` or `elem_var = iter_var.next()`
+    let (elem_sid, rest_body) = extract_leading_stmt(ir, body)?;
+    let Stmt::AssignVar {
+        var: elem_var,
+        value: next_val,
+    } = ir.stmt(elem_sid).stmt
+    else {
+        return None;
+    };
+    if elem_var == iter_var || !matches!(ir.var(elem_var).kind, VarKind::Local | VarKind::Temp) {
+        return None;
+    }
+    let next_call = match &ir.val(next_val).op {
+        ValueOp::Cast {
+            operand,
+            is_checkcast: true,
+            ..
+        } if ir.val(*operand).bound_var.is_none() => *operand,
+        _ => next_val,
+    };
+    let ValueOp::Invoke {
+        owner: nx_owner,
+        name: nx_name,
+        receiver: Some(nx_recv),
+        args: nx_args,
+        ..
+    } = &ir.val(next_call).op
+    else {
+        return None;
+    };
+    if nx_name != "next"
+        || !nx_args.is_empty()
+        || (nx_owner != "java/util/Iterator" && nx_owner != "java/util/ListIterator")
+        || !val_is_var(ir, *nx_recv, iter_var)
+    {
+        return None;
+    }
+
+    // Verify `iter_var` is unused in `rest_body` and unused outside `(it_sid, loop_rid)`,
+    // and `elem_var` is unused outside `loop_rid`!
+    let mut rest_counts = HashMap::new();
+    count_region_var_mentions(ir, rest_body, &mut rest_counts);
+    if rest_counts.get(&iter_var).copied().unwrap_or(0) != 0 {
+        return None;
+    }
+
+    let mut local_counts = HashMap::new();
+    count_stmt_var_mentions(ir, it_sid, &mut local_counts);
+    count_region_var_mentions(ir, loop_rid, &mut local_counts);
+    if local_counts.get(&iter_var).copied().unwrap_or(0)
+        != total_counts.get(&iter_var).copied().unwrap_or(0)
+    {
+        return None;
+    }
+
+    let mut loop_counts = HashMap::new();
+    count_region_var_mentions(ir, loop_rid, &mut loop_counts);
+    if loop_counts.get(&elem_var).copied().unwrap_or(0)
+        != total_counts.get(&elem_var).copied().unwrap_or(0)
+    {
+        return None;
+    }
+
+    let prefix = if prev_stmts.len() > 1 {
+        Some(ir.alloc_region(Region::Block {
+            stmts: prev_stmts[..prev_stmts.len() - 1].to_vec(),
+        }))
+    } else {
+        None
+    };
+    let fe_reg = ir.alloc_region(Region::Loop {
+        label,
+        kind: LoopKind::ForEach {
+            elem_var,
+            iterable: iterable_val,
+            iter_var: Some(iter_var),
+        },
+        body: rest_body,
+    });
+    Some((prefix, fe_reg))
+}
+
+fn val_as_var(ir: &MethodIr, v: ValueId) -> Option<VarId> {
+    if let Some(bv) = ir.val(v).bound_var {
+        return Some(bv);
+    }
+    match ir.val(v).op {
+        ValueOp::Var(vid) => Some(vid),
+        _ => None,
+    }
+}
+
+fn val_is_var(ir: &MethodIr, v: ValueId, target: VarId) -> bool {
+    val_as_var(ir, v) == Some(target)
+}
+
+fn extract_leading_stmt(ir: &mut MethodIr, body: RegionId) -> Option<(StmtId, RegionId)> {
+    match ir.region(body).clone() {
+        Region::Block { stmts } => {
+            let first_pos = stmts
+                .iter()
+                .position(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))?;
+            let first = stmts[first_pos];
+            let rem: Vec<StmtId> = stmts[first_pos + 1..].to_vec();
+            let rest = if rem.is_empty() {
+                ir.alloc_region(Region::Empty)
+            } else {
+                ir.alloc_region(Region::Block { stmts: rem })
+            };
+            Some((first, rest))
+        }
+        Region::Seq(mut items) => {
+            let first_idx = items
+                .iter()
+                .position(|&r| !matches!(ir.region(r), Region::Empty))?;
+            let (first, rem_first) = extract_leading_stmt(ir, items[first_idx])?;
+            let mut new_items = Vec::with_capacity(items.len());
+            if !matches!(ir.region(rem_first), Region::Empty) {
+                new_items.push(rem_first);
+            }
+            new_items.extend(items.drain(first_idx + 1..));
+            let rest = match new_items.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => new_items[0],
+                _ => ir.alloc_region(Region::Seq(new_items)),
+            };
+            Some((first, rest))
+        }
+        _ => None,
+    }
+}
+
+fn count_value_var_mentions(ir: &MethodIr, root: ValueId, counts: &mut HashMap<VarId, usize>) {
+    let mut stack = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if let Some(bv) = ir.val(v).bound_var {
+            *counts.entry(bv).or_insert(0) += 1;
+            continue;
+        }
+        match &ir.val(v).op {
+            ValueOp::Var(vid) => *counts.entry(*vid).or_insert(0) += 1,
+            ValueOp::Phi { .. } => {}
+            op => {
+                for c in MethodIr::value_operands(op) {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+}
+
+fn count_stmt_var_mentions(ir: &MethodIr, sid: StmtId, counts: &mut HashMap<VarId, usize>) {
+    match &ir.stmt(sid).stmt {
+        Stmt::AssignVar { var, value } => {
+            *counts.entry(*var).or_insert(0) += 1;
+            if ir.val(*value).bound_var == Some(*var) {
+                for c in MethodIr::value_operands(&ir.val(*value).op) {
+                    count_value_var_mentions(ir, c, counts);
+                }
+            } else {
+                count_value_var_mentions(ir, *value, counts);
+            }
+        }
+        Stmt::CompoundAssign { var, rhs, .. } => {
+            *counts.entry(*var).or_insert(0) += 1;
+            count_value_var_mentions(ir, *rhs, counts);
+        }
+        Stmt::IncDec { var, .. } => {
+            *counts.entry(*var).or_insert(0) += 1;
+        }
+        Stmt::Eval(v) => {
+            for c in MethodIr::value_operands(&ir.val(*v).op) {
+                count_value_var_mentions(ir, c, counts);
+            }
+        }
+        Stmt::PutStatic { value, .. }
+        | Stmt::MonitorEnter(value)
+        | Stmt::MonitorExit(value) => count_value_var_mentions(ir, *value, counts),
+        Stmt::PutField { object, value, .. } => {
+            count_value_var_mentions(ir, *object, counts);
+            count_value_var_mentions(ir, *value, counts);
+        }
+        Stmt::ArrayStore {
+            array,
+            index,
+            value,
+            ..
+        } => {
+            count_value_var_mentions(ir, *array, counts);
+            count_value_var_mentions(ir, *index, counts);
+            count_value_var_mentions(ir, *value, counts);
+        }
+        Stmt::SuperOrThisInit { args, .. } => {
+            for &a in args {
+                count_value_var_mentions(ir, a, counts);
+            }
+        }
+        Stmt::StoreSlot { .. } | Stmt::Nop => {}
+    }
+}
+
+fn count_region_var_mentions(ir: &MethodIr, rid: RegionId, counts: &mut HashMap<VarId, usize>) {
+    match ir.region(rid) {
+        Region::Empty | Region::Break(_) | Region::Continue(_) | Region::Return(None) => {}
+        Region::Block { stmts } => {
+            for &sid in stmts {
+                count_stmt_var_mentions(ir, sid, counts);
+            }
+        }
+        Region::Seq(items) => {
+            for &r in items {
+                count_region_var_mentions(ir, r, counts);
+            }
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            count_value_var_mentions(ir, *cond, counts);
+            count_region_var_mentions(ir, *then_region, counts);
+            if let Some(e) = else_region {
+                count_region_var_mentions(ir, *e, counts);
+            }
+        }
+        Region::Loop { kind, body, .. } => {
+            match kind {
+                LoopKind::Infinite => {}
+                LoopKind::While { cond } | LoopKind::DoWhile { cond } => {
+                    count_value_var_mentions(ir, *cond, counts);
+                }
+                LoopKind::For { init, cond, update } => {
+                    if let Some(i) = init {
+                        count_stmt_var_mentions(ir, *i, counts);
+                    }
+                    count_value_var_mentions(ir, *cond, counts);
+                    if let Some(u) = update {
+                        count_stmt_var_mentions(ir, *u, counts);
+                    }
+                }
+                LoopKind::ForEach {
+                    elem_var,
+                    iterable,
+                    iter_var,
+                } => {
+                    *counts.entry(*elem_var).or_insert(0) += 1;
+                    if let Some(iv) = iter_var {
+                        *counts.entry(*iv).or_insert(0) += 1;
+                    }
+                    count_value_var_mentions(ir, *iterable, counts);
+                }
+            }
+            count_region_var_mentions(ir, *body, counts);
+        }
+        Region::Switch {
+            selector, cases, ..
+        } => {
+            count_value_var_mentions(ir, *selector, counts);
+            for c in cases {
+                count_region_var_mentions(ir, c.body, counts);
+            }
+        }
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        } => {
+            count_region_var_mentions(ir, *try_body, counts);
+            for c in catches {
+                *counts.entry(c.exception_var).or_insert(0) += 1;
+                count_region_var_mentions(ir, c.body, counts);
+            }
+            if let Some(f) = finally_body {
+                count_region_var_mentions(ir, *f, counts);
+            }
+        }
+        Region::TryWithResources {
+            resources,
+            try_body,
+            catches,
+            finally_body,
+        } => {
+            for &(rv, init) in resources {
+                *counts.entry(rv).or_insert(0) += 1;
+                count_value_var_mentions(ir, init, counts);
+            }
+            count_region_var_mentions(ir, *try_body, counts);
+            for c in catches {
+                *counts.entry(c.exception_var).or_insert(0) += 1;
+                count_region_var_mentions(ir, c.body, counts);
+            }
+            if let Some(f) = finally_body {
+                count_region_var_mentions(ir, *f, counts);
+            }
+        }
+        Region::Synchronized { monitor, body } => {
+            count_value_var_mentions(ir, *monitor, counts);
+            count_region_var_mentions(ir, *body, counts);
+        }
+        Region::LabeledBlock { body, .. } => {
+            count_region_var_mentions(ir, *body, counts);
+        }
+        Region::Return(Some(v)) | Region::Throw(v) => count_value_var_mentions(ir, *v, counts),
+    }
+}
+
+fn region_writes_var(ir: &MethodIr, rid: RegionId, target: VarId) -> bool {
+    match ir.region(rid) {
+        Region::Block { stmts } => stmts.iter().any(|&s| match ir.stmt(s).stmt {
+            Stmt::AssignVar { var, .. }
+            | Stmt::CompoundAssign { var, .. }
+            | Stmt::IncDec { var, .. } => var == target,
+            _ => false,
+        }),
+        Region::Seq(items) => items.iter().any(|&r| region_writes_var(ir, r, target)),
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            region_writes_var(ir, *then_region, target)
+                || else_region.map_or(false, |e| region_writes_var(ir, e, target))
+        }
+        Region::Loop { kind, body, .. } => {
+            let hdr = match kind {
+                LoopKind::For { init, update, .. } => {
+                    let check = |s: StmtId| match ir.stmt(s).stmt {
+                        Stmt::AssignVar { var, .. }
+                        | Stmt::CompoundAssign { var, .. }
+                        | Stmt::IncDec { var, .. } => var == target,
+                        _ => false,
+                    };
+                    init.map_or(false, check) || update.map_or(false, check)
+                }
+                LoopKind::ForEach { elem_var, .. } => *elem_var == target,
+                _ => false,
+            };
+            hdr || region_writes_var(ir, *body, target)
+        }
+        Region::Switch { cases, .. } => cases
+            .iter()
+            .any(|c| region_writes_var(ir, c.body, target)),
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        } => {
+            region_writes_var(ir, *try_body, target)
+                || catches
+                    .iter()
+                    .any(|c| c.exception_var == target || region_writes_var(ir, c.body, target))
+                || finally_body.map_or(false, |f| region_writes_var(ir, f, target))
+        }
+        Region::TryWithResources {
+            resources,
+            try_body,
+            catches,
+            finally_body,
+        } => {
+            resources.iter().any(|&(rv, _)| rv == target)
+                || region_writes_var(ir, *try_body, target)
+                || catches
+                    .iter()
+                    .any(|c| c.exception_var == target || region_writes_var(ir, c.body, target))
+                || finally_body.map_or(false, |f| region_writes_var(ir, f, target))
+        }
+        Region::Synchronized { body, .. } | Region::LabeledBlock { body, .. } => {
+            region_writes_var(ir, *body, target)
+        }
+        _ => false,
+    }
+}
+
+/// Recover Java `switch (str)` from javac's 2-switch `hashCode()` + `equals()` bytecode idiom.
+fn recover_string_switches(ir: &mut MethodIr, root: RegionId) -> RegionId {
+    let mut total_counts = HashMap::new();
+    count_region_var_mentions(ir, root, &mut total_counts);
+    recover_string_switches_in(ir, root, &total_counts)
+}
+
+fn recover_string_switches_in(
+    ir: &mut MethodIr,
+    rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> RegionId {
+    let reg = ir.region(rid).clone();
+    match reg {
+        Region::Seq(items) => {
+            let mapped: Vec<RegionId> = items
+                .into_iter()
+                .map(|r| recover_string_switches_in(ir, r, total_counts))
+                .collect();
+            let mut out = Vec::with_capacity(mapped.len());
+            let mut i = 0;
+            while i < mapped.len() {
+                if i + 2 < mapped.len() {
+                    if let Some((prefix_opt, merged_sw)) = try_fuse_string_switch(
+                        ir,
+                        mapped[i],
+                        mapped[i + 1],
+                        mapped[i + 2],
+                        total_counts,
+                    ) {
+                        if let Some(p) = prefix_opt {
+                            out.push(p);
+                        }
+                        out.push(merged_sw);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(mapped[i]);
+                i += 1;
+            }
+            match out.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => out[0],
+                _ => ir.alloc_region(Region::Seq(out)),
+            }
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = recover_string_switches_in(ir, then_region, total_counts);
+            let e = else_region.map(|er| recover_string_switches_in(ir, er, total_counts));
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Loop { label, kind, body } => {
+            let b = recover_string_switches_in(ir, body, total_counts);
+            ir.alloc_region(Region::Loop {
+                label,
+                kind,
+                body: b,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = recover_string_switches_in(ir, c.body, total_counts);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::TryCatch {
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = recover_string_switches_in(ir, try_body, total_counts);
+            for c in &mut catches {
+                c.body = recover_string_switches_in(ir, c.body, total_counts);
+            }
+            let fb = finally_body.map(|f| recover_string_switches_in(ir, f, total_counts));
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::Synchronized { monitor, body } => {
+            let b = recover_string_switches_in(ir, body, total_counts);
+            ir.alloc_region(Region::Synchronized { monitor, body: b })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = recover_string_switches_in(ir, body, total_counts);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        _ => rid,
+    }
+}
+
+fn try_fuse_string_switch(
+    ir: &mut MethodIr,
+    init_blk: RegionId,
+    hash_sw_rid: RegionId,
+    body_sw_rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> Option<(Option<RegionId>, RegionId)> {
+    let Region::Block { stmts: prev_stmts } = ir.region(init_blk).clone() else {
+        return None;
+    };
+    if prev_stmts.is_empty() {
+        return None;
+    }
+
+    // 1. Check `hash_sw`: `switch (str_var.hashCode()) { ... }`
+    let Region::Switch {
+        selector: hash_sel,
+        cases: hash_cases,
+        ..
+    } = ir.region(hash_sw_rid).clone()
+    else {
+        return None;
+    };
+    if hash_cases.is_empty() || ir.val(hash_sel).bound_var.is_some() {
+        return None;
+    }
+    let ValueOp::Invoke {
+        owner: h_owner,
+        name: h_name,
+        receiver: Some(str_recv),
+        args: h_args,
+        ..
+    } = &ir.val(hash_sel).op
+    else {
+        return None;
+    };
+    if h_owner != "java/lang/String" || h_name != "hashCode" || !h_args.is_empty() {
+        return None;
+    }
+    let str_recv = *str_recv;
+    let str_var = val_as_var(ir, str_recv)?;
+    if ir.var(str_var).ty != JType::java_lang_string() {
+        return None;
+    }
+
+    // 2. Check `body_sw`: `switch (idx_var) { ... }`
+    let Region::Switch {
+        label: body_label,
+        selector: body_sel,
+        cases: body_cases,
+    } = ir.region(body_sw_rid).clone()
+    else {
+        return None;
+    };
+    let idx_var = val_as_var(ir, body_sel)?;
+    if idx_var == str_var
+        || ir.var(idx_var).ty != JType::Int
+        || !matches!(ir.var(idx_var).kind, VarKind::Local | VarKind::Temp)
+    {
+        return None;
+    }
+
+    // 3. Find `idx_var = -1;` (and optional `str_var = str_expr;`) at the tail of `prev_stmts`
+    let last_pos = prev_stmts
+        .iter()
+        .rposition(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))?;
+    let second_last_pos = prev_stmts[..last_pos]
+        .iter()
+        .rposition(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop));
+
+    let is_idx_init = |sid: StmtId| -> bool {
+        matches!(
+            ir.stmt(sid).stmt,
+            Stmt::AssignVar { var, value }
+                if var == idx_var && matches!(ir.val(value).op, ValueOp::Const(Literal::Int(-1)))
+        )
+    };
+    let get_str_init = |sid: StmtId| -> Option<ValueId> {
+        if let Stmt::AssignVar { var, value } = ir.stmt(sid).stmt {
+            if var == str_var
+                && matches!(ir.var(str_var).kind, VarKind::Local | VarKind::Temp)
+                && ir.val(value).ty == JType::java_lang_string()
+                && !matches!(
+                    ir.val(value).op,
+                    ValueOp::Phi { .. } | ValueOp::CaughtException { .. } | ValueOp::New { .. }
+                )
+                && (ir.val(value).bound_var.is_none() || ir.val(value).bound_var == Some(str_var))
+            {
+                return Some(value);
+            }
+        }
+        None
+    };
+
+    let (idx_init_sid, str_init_opt, keep_prefix_len) = if is_idx_init(prev_stmts[last_pos]) {
+        // `[str_var = expr;] idx_var = -1;`
+        if let Some(p2) = second_last_pos {
+            if let Some(sv) = get_str_init(prev_stmts[p2]) {
+                (prev_stmts[last_pos], Some((prev_stmts[p2], sv)), p2)
+            } else {
+                (prev_stmts[last_pos], None, last_pos)
+            }
+        } else {
+            (prev_stmts[last_pos], None, last_pos)
+        }
+    } else if let Some(p2) = second_last_pos {
+        // `idx_var = -1; str_var = expr;`
+        if is_idx_init(prev_stmts[p2]) {
+            if let Some(sv) = get_str_init(prev_stmts[last_pos]) {
+                (prev_stmts[p2], Some((prev_stmts[last_pos], sv)), p2)
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    // 4. Parse every case of `hash_sw` into `idx -> Vec<String>` and verify exact Java hashCode!
+    let mut idx_to_strings: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+    let mut seen_strings: HashSet<String> = HashSet::new();
+    for hc in &hash_cases {
+        if hc.is_default {
+            if hc.keys.is_empty() && region_is_empty_or_break(ir, hc.body) {
+                continue;
+            }
+            return None;
+        }
+        if hc.keys.len() != 1 {
+            return None;
+        }
+        let SwitchCaseKey::Int(expected_hash) = hc.keys[0] else {
+            return None;
+        };
+        let mut pairs: Vec<(String, i32)> = Vec::new();
+        if !extract_hash_case_mappings(ir, hc.body, str_var, idx_var, &mut pairs) || pairs.is_empty()
+        {
+            return None;
+        }
+        for (lit, case_idx) in pairs {
+            if java_string_hash(&lit) != expected_hash || !seen_strings.insert(lit.clone()) {
+                return None;
+            }
+            idx_to_strings.entry(case_idx).or_default().push(lit);
+        }
+    }
+    if idx_to_strings.is_empty() {
+        return None;
+    }
+
+    // 5. Verify `idx_var` is NEVER used outside `(idx_init_sid, hash_sw, body_sw)` and never inside `body_sw` case bodies!
+    for bc in &body_cases {
+        let mut bc_counts = HashMap::new();
+        count_region_var_mentions(ir, bc.body, &mut bc_counts);
+        if bc_counts.get(&idx_var).copied().unwrap_or(0) != 0 {
+            return None;
+        }
+    }
+    let mut local_idx_counts = HashMap::new();
+    count_stmt_var_mentions(ir, idx_init_sid, &mut local_idx_counts);
+    count_region_var_mentions(ir, hash_sw_rid, &mut local_idx_counts);
+    count_region_var_mentions(ir, body_sw_rid, &mut local_idx_counts);
+    if local_idx_counts.get(&idx_var).copied().unwrap_or(0)
+        != total_counts.get(&idx_var).copied().unwrap_or(0)
+    {
+        return None;
+    }
+
+    // 6. Verify every non-default key in `body_sw` maps cleanly to string literal(s) in `idx_to_strings`
+    let mut mapped_body_cases: Vec<SwitchCaseRegion> = Vec::with_capacity(body_cases.len());
+    let mut used_indices: HashSet<i32> = HashSet::new();
+    for bc in &body_cases {
+        let mut new_keys: Vec<SwitchCaseKey> = Vec::new();
+        for k in &bc.keys {
+            let SwitchCaseKey::Int(ci) = *k else {
+                return None;
+            };
+            let lits = idx_to_strings.get(&ci)?;
+            used_indices.insert(ci);
+            for lit in lits {
+                new_keys.push(SwitchCaseKey::String(lit.clone()));
+            }
+        }
+        mapped_body_cases.push(SwitchCaseRegion {
+            keys: new_keys,
+            is_default: bc.is_default,
+            body: bc.body,
+        });
+    }
+    if used_indices.len() != idx_to_strings.len() {
+        return None;
+    }
+
+    // 7. Decide whether to inline `str_var = str_expr` directly into `switch (str_expr)`
+    let mut final_selector = str_recv;
+    let mut final_prefix_end = last_pos;
+    if let Some((str_sid, str_expr)) = str_init_opt {
+        let mut str_local = HashMap::new();
+        count_stmt_var_mentions(ir, str_sid, &mut str_local);
+        count_region_var_mentions(ir, hash_sw_rid, &mut str_local);
+        let mut str_in_body = HashMap::new();
+        count_region_var_mentions(ir, body_sw_rid, &mut str_in_body);
+        if str_in_body.get(&str_var).copied().unwrap_or(0) == 0
+            && str_local.get(&str_var).copied().unwrap_or(0)
+                == total_counts.get(&str_var).copied().unwrap_or(0)
+        {
+            if ir.val(str_expr).bound_var == Some(str_var) {
+                ir.val_mut(str_expr).bound_var = None;
+            }
+            final_selector = str_expr;
+            final_prefix_end = keep_prefix_len;
+        } else if !is_idx_init(prev_stmts[last_pos]) {
+            // Order was `idx_var = -1; str_var = expr;` and `str_var` is still needed!
+            // Keep `str_var = expr;` in prefix (without `idx_var = -1;`).
+            let mut kept: Vec<StmtId> = prev_stmts[..keep_prefix_len].to_vec();
+            kept.push(str_sid);
+            let prefix = Some(ir.alloc_region(Region::Block { stmts: kept }));
+            let merged = ir.alloc_region(Region::Switch {
+                label: body_label,
+                selector: final_selector,
+                cases: mapped_body_cases,
+            });
+            return Some((prefix, merged));
+        }
+    }
+
+    let prefix = if final_prefix_end > 0 {
+        Some(ir.alloc_region(Region::Block {
+            stmts: prev_stmts[..final_prefix_end].to_vec(),
+        }))
+    } else {
+        None
+    };
+    let merged = ir.alloc_region(Region::Switch {
+        label: body_label,
+        selector: final_selector,
+        cases: mapped_body_cases,
+    });
+    Some((prefix, merged))
+}
+
+fn java_string_hash(s: &str) -> i32 {
+    let mut h: i32 = 0;
+    for unit in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(unit as i32);
+    }
+    h
+}
+
+fn region_is_empty_or_break(ir: &MethodIr, rid: RegionId) -> bool {
+    match ir.region(rid) {
+        Region::Empty | Region::Break(None) => true,
+        Region::Block { stmts } => stmts.iter().all(|&s| matches!(ir.stmt(s).stmt, Stmt::Nop)),
+        Region::Seq(items) => items.iter().all(|&r| region_is_empty_or_break(ir, r)),
+        _ => false,
+    }
+}
+
+/// True if `rid` only does optional `idx_var = -1;` (redundant Phi edge-copy) and/or `break;`.
+fn region_is_default_exit_break(ir: &MethodIr, rid: RegionId, idx_var: VarId) -> bool {
+    match ir.region(rid) {
+        Region::Empty | Region::Break(None) => true,
+        Region::Block { stmts } => stmts.iter().all(|&s| match ir.stmt(s).stmt {
+            Stmt::Nop => true,
+            Stmt::AssignVar { var, value } if var == idx_var => {
+                matches!(ir.val(value).op, ValueOp::Const(Literal::Int(-1)))
+            }
+            _ => false,
+        }),
+        Region::Seq(items) => items
+            .iter()
+            .all(|&r| region_is_default_exit_break(ir, r, idx_var)),
+        _ => false,
+    }
+}
+
+fn match_string_equals(ir: &MethodIr, cond: ValueId, str_var: VarId) -> Option<(String, bool)> {
+    if ir.val(cond).bound_var.is_some() {
+        return None;
+    }
+    let (inner, negated) = match ir.val(cond).op {
+        ValueOp::Unary {
+            op: crate::ir::UnaryOp::Not,
+            operand,
+        } if ir.val(operand).bound_var.is_none() => (operand, true),
+        _ => (cond, false),
+    };
+    let ValueOp::Invoke {
+        owner,
+        name,
+        receiver: Some(recv),
+        args,
+        ..
+    } = &ir.val(inner).op
+    else {
+        return None;
+    };
+    if name != "equals" || args.len() != 1 || (owner != "java/lang/String" && owner != "java/lang/Object") {
+        return None;
+    }
+    if val_is_var(ir, *recv, str_var) {
+        if let ValueOp::Const(Literal::String(s)) = &ir.val(args[0]).op {
+            return Some((s.clone(), negated));
+        }
+    }
+    if val_is_var(ir, args[0], str_var) {
+        if let ValueOp::Const(Literal::String(s)) = &ir.val(*recv).op {
+            return Some((s.clone(), negated));
+        }
+    }
+    None
+}
+
+fn extract_single_idx_assign(ir: &MethodIr, rid: RegionId, idx_var: VarId) -> Option<i32> {
+    match ir.region(rid) {
+        Region::Block { stmts } => {
+            let live: Vec<StmtId> = stmts
+                .iter()
+                .copied()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            if live.len() != 1 {
+                return None;
+            }
+            match ir.stmt(live[0]).stmt {
+                Stmt::AssignVar { var, value } if var == idx_var => match ir.val(value).op {
+                    ValueOp::Const(Literal::Int(k)) if k >= 0 => Some(k),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        Region::Seq(items) => {
+            let mut found: Option<i32> = None;
+            for &r in items {
+                if region_is_empty_or_break(ir, r) {
+                    continue;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = extract_single_idx_assign(ir, r, idx_var);
+                found?;
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
+fn extract_hash_case_mappings(
+    ir: &MethodIr,
+    rid: RegionId,
+    str_var: VarId,
+    idx_var: VarId,
+    out: &mut Vec<(String, i32)>,
+) -> bool {
+    if region_is_default_exit_break(ir, rid, idx_var) {
+        return true;
+    }
+    match ir.region(rid) {
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let Some((lit, negated)) = match_string_equals(ir, *cond, str_var) else {
+                return false;
+            };
+            if !negated {
+                let Some(k) = extract_single_idx_assign(ir, *then_region, idx_var) else {
+                    return false;
+                };
+                out.push((lit, k));
+                if let Some(er) = else_region {
+                    extract_hash_case_mappings(ir, *er, str_var, idx_var, out)
+                } else {
+                    true
+                }
+            } else {
+                // `if (!s.equals("lit")) { <break or nested hash collision chain> } else { idx = K; break; }`
+                let Some(er) = else_region else {
+                    return false;
+                };
+                let Some(k) = extract_single_idx_assign(ir, *er, idx_var) else {
+                    return false;
+                };
+                out.push((lit, k));
+                extract_hash_case_mappings(ir, *then_region, str_var, idx_var, out)
+            }
+        }
+        Region::Seq(items) => {
+            let mut j = 0;
+            while j < items.len() {
+                if region_is_default_exit_break(ir, items[j], idx_var) {
+                    j += 1;
+                    continue;
+                }
+                if let Region::If {
+                    cond,
+                    then_region,
+                    else_region: None,
+                } = ir.region(items[j])
+                {
+                    if let Some((lit, true)) = match_string_equals(ir, *cond, str_var) {
+                        if region_is_default_exit_break(ir, *then_region, idx_var)
+                            && j + 1 < items.len()
+                        {
+                            if let Some(k) = extract_single_idx_assign(ir, items[j + 1], idx_var) {
+                                out.push((lit, k));
+                                j += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if !extract_hash_case_mappings(ir, items[j], str_var, idx_var, out) {
+                    return false;
+                }
+                j += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// For JDK 25+ JEP 492 constructors with pre-super guards (`assert cond; super(...);`),
+/// flatten `if (cond) { super(...); ... } else { throw ...; }` into `if (!cond) { throw ...; } super(...); ...`
+/// so `super(...)` stays at top-level constructor scope as required by Java syntax.
+fn unwrap_ctor_super_guard(ir: &mut MethodIr, rid: RegionId) -> RegionId {
+    if !ir.is_constructor {
+        return rid;
+    }
+    match ir.region(rid).clone() {
+        Region::If {
+            cond,
+            then_region,
+            else_region: Some(else_r),
+        } => {
+            if region_always_exits(ir, else_r) && region_contains_super_or_this_init(ir, then_region)
+            {
+                let neg = negate_condition(ir, cond);
+                let guard = ir.alloc_region(Region::If {
+                    cond: neg,
+                    then_region: else_r,
+                    else_region: None,
+                });
+                let tail = unwrap_ctor_super_guard(ir, then_region);
+                ir.alloc_region(Region::Seq(vec![guard, tail]))
+            } else if region_always_exits(ir, then_region)
+                && region_contains_super_or_this_init(ir, else_r)
+            {
+                let guard = ir.alloc_region(Region::If {
+                    cond,
+                    then_region,
+                    else_region: None,
+                });
+                let tail = unwrap_ctor_super_guard(ir, else_r);
+                ir.alloc_region(Region::Seq(vec![guard, tail]))
+            } else {
+                rid
+            }
+        }
+        Region::Seq(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for r in items {
+                out.push(unwrap_ctor_super_guard(ir, r));
+            }
+            ir.alloc_region(Region::Seq(out))
+        }
+        _ => rid,
+    }
+}
+
+fn region_contains_super_or_this_init(ir: &MethodIr, rid: RegionId) -> bool {
+    match ir.region(rid) {
+        Region::Block { stmts } => stmts
+            .iter()
+            .any(|&s| matches!(ir.stmt(s).stmt, Stmt::SuperOrThisInit { .. })),
+        Region::Seq(items) => items
+            .iter()
+            .any(|&r| region_contains_super_or_this_init(ir, r)),
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            region_contains_super_or_this_init(ir, *then_region)
+                || else_region.map_or(false, |e| region_contains_super_or_this_init(ir, e))
+        }
+        _ => false,
+    }
+}
+
+/// Flatten nested `Seq`s and merge consecutive `Region::Block` siblings so multi-statement
+/// syntax sugar (`for-each`, `String switch`, `try-with-resources`) sees contiguous init statements.
+fn flatten_adjacent_blocks(ir: &mut MethodIr, rid: RegionId) -> RegionId {
+    match ir.region(rid).clone() {
+        Region::Seq(items) => {
+            let mut flat: Vec<RegionId> = Vec::with_capacity(items.len());
+            for r in items {
+                let nr = flatten_adjacent_blocks(ir, r);
+                match ir.region(nr).clone() {
+                    Region::Empty => {}
+                    Region::Seq(sub) => flat.extend(sub),
+                    _ => flat.push(nr),
+                }
+            }
+            let mut merged: Vec<RegionId> = Vec::with_capacity(flat.len());
+            for r in flat {
+                if let (Some(&last_r), Region::Block { stmts: cur_stmts }) =
+                    (merged.last(), ir.region(r).clone())
+                {
+                    if let Region::Block {
+                        stmts: mut prev_stmts,
+                    } = ir.region(last_r).clone()
+                    {
+                        prev_stmts.extend(cur_stmts);
+                        let comb = ir.alloc_region(Region::Block { stmts: prev_stmts });
+                        *merged.last_mut().unwrap() = comb;
+                        continue;
+                    }
+                }
+                merged.push(r);
+            }
+            match merged.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => merged[0],
+                _ => ir.alloc_region(Region::Seq(merged)),
+            }
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = flatten_adjacent_blocks(ir, then_region);
+            let e = else_region.map(|er| flatten_adjacent_blocks(ir, er));
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Loop { label, kind, body } => {
+            let b = flatten_adjacent_blocks(ir, body);
+            ir.alloc_region(Region::Loop {
+                label,
+                kind,
+                body: b,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = flatten_adjacent_blocks(ir, c.body);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::TryCatch {
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = flatten_adjacent_blocks(ir, try_body);
+            for c in &mut catches {
+                c.body = flatten_adjacent_blocks(ir, c.body);
+            }
+            let fb = finally_body.map(|f| flatten_adjacent_blocks(ir, f));
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::Synchronized { monitor, body } => {
+            let b = flatten_adjacent_blocks(ir, body);
+            ir.alloc_region(Region::Synchronized { monitor, body: b })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = flatten_adjacent_blocks(ir, body);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        _ => rid,
+    }
+}
+
+/// Recover Java `try (Type res = init) { ... }` from both JDK 9+ (simplified close+addSuppressed)
+/// and JDK 8 (primary `Throwable = null` + nested try/catch) bytecode idioms, then collapse nested
+/// multi-resource TWRs, enclosing catch/finally clauses, and trailing `v = expr; } return v;`.
+fn recover_try_with_resources(ir: &mut MethodIr, root: RegionId) -> RegionId {
+    let mut total_counts = HashMap::new();
+    count_region_var_mentions(ir, root, &mut total_counts);
+    recover_twr_in(ir, root, &total_counts)
+}
+
+fn recover_twr_in(
+    ir: &mut MethodIr,
+    rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> RegionId {
+    let reg = ir.region(rid).clone();
+    match reg {
+        Region::Seq(items) => {
+            let mapped: Vec<RegionId> = items
+                .into_iter()
+                .map(|r| recover_twr_in(ir, r, total_counts))
+                .collect();
+            let mut out: Vec<RegionId> = Vec::with_capacity(mapped.len());
+            let mut i = 0;
+            while i < mapped.len() {
+                if i + 2 < mapped.len() {
+                    if let Some((prefix_opt, twr_reg, rem_after_opt)) = try_match_twr_triple(
+                        ir,
+                        mapped[i],
+                        mapped[i + 1],
+                        mapped[i + 2],
+                        total_counts,
+                    ) {
+                        if let Some(p) = prefix_opt {
+                            out.push(p);
+                        }
+                        out.push(twr_reg);
+                        if let Some(rem) = rem_after_opt {
+                            // Try fusing immediate `return ret_var;` right into `twr_reg`!
+                            if !try_fuse_twr_trailing_return(ir, out.last_mut().unwrap(), rem, total_counts)
+                            {
+                                out.push(rem);
+                            }
+                        }
+                        i += 3;
+                        continue;
+                    }
+                }
+                // Also fuse `TryWithResources` directly followed by `Return(Some(rv))` in `Seq`!
+                if let Some(last_r) = out.last_mut() {
+                    if try_fuse_twr_trailing_return(ir, last_r, mapped[i], total_counts) {
+                        i += 1;
+                        continue;
+                    }
+                }
+                out.push(mapped[i]);
+                i += 1;
+            }
+            match out.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => out[0],
+                _ => ir.alloc_region(Region::Seq(out)),
+            }
+        }
+        Region::TryCatch {
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = recover_twr_in(ir, try_body, total_counts);
+            for c in &mut catches {
+                c.body = recover_twr_in(ir, c.body, total_counts);
+            }
+            let fb = finally_body.map(|f| recover_twr_in(ir, f, total_counts));
+            // Collapse `try { try (Res r = ...) { body } } catch (SpecificEx e) { ... }` into one `TryWithResources`!
+            // Do NOT collapse a single `catch (Throwable)` here so an enclosing outer TWR resource can match first!
+            let is_single_catch_all = catches.len() == 1
+                && is_catch_all_or_throwable(&catches[0].catch_type)
+                && fb.is_none();
+            if !is_single_catch_all {
+                if let Region::TryWithResources {
+                    resources,
+                    try_body: inner_tb,
+                    catches: inner_catches,
+                    finally_body: None,
+                } = ir.region(tb).clone()
+                {
+                    if inner_catches.is_empty() {
+                        return ir.alloc_region(Region::TryWithResources {
+                            resources,
+                            try_body: inner_tb,
+                            catches,
+                            finally_body: fb,
+                        });
+                    }
+                }
+            }
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = recover_twr_in(ir, then_region, total_counts);
+            let e = else_region.map(|er| recover_twr_in(ir, er, total_counts));
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Loop { label, kind, body } => {
+            let b = recover_twr_in(ir, body, total_counts);
+            ir.alloc_region(Region::Loop {
+                label,
+                kind,
+                body: b,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = recover_twr_in(ir, c.body, total_counts);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::Synchronized { monitor, body } => {
+            let b = recover_twr_in(ir, body, total_counts);
+            ir.alloc_region(Region::Synchronized { monitor, body: b })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = recover_twr_in(ir, body, total_counts);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        _ => rid,
+    }
+}
+
+fn try_match_twr_triple(
+    ir: &mut MethodIr,
+    init_blk: RegionId,
+    try_rid: RegionId,
+    after_rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> Option<(Option<RegionId>, RegionId, Option<RegionId>)> {
+    let Region::Block { stmts: prev_stmts } = ir.region(init_blk).clone() else {
+        return None;
+    };
+    let live_indices: Vec<usize> = prev_stmts
+        .iter()
+        .enumerate()
+        .filter(|(_, &s)| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+        .map(|(i, _)| i)
+        .collect();
+    if live_indices.is_empty() {
+        return None;
+    }
+
+    // Try JDK 9+ pattern first: `[res = init]`, `try { body } catch (Throwable e0) { [if (res != null)] try { res.close(); } catch (Throwable e1) { e0.addSuppressed(e1); } throw e0; }`, `[if (res != null)] res.close();`
+    if let Some(res) =
+        try_match_jdk9_twr(ir, &prev_stmts, &live_indices, try_rid, after_rid, total_counts)
+    {
+        return Some(res);
+    }
+
+    // Try JDK 8 pattern: `[res = init; primary = null;]`, `try { try { body } catch (Throwable e1) { primary = e1; throw e1; } } catch (Throwable e2) { if (res != null) ... throw e2; }`, `[if (res != null)] res.close();`
+    if live_indices.len() >= 2 {
+        if let Some(res) =
+            try_match_jdk8_twr(ir, &prev_stmts, &live_indices, try_rid, after_rid, total_counts)
+        {
+            return Some(res);
+        }
+    }
+
+    None
+}
+
+fn is_valid_twr_resource(ir: &MethodIr, res_var: VarId, init_expr: ValueId) -> bool {
+    if !matches!(ir.var(res_var).kind, VarKind::Local | VarKind::Temp) {
+        return false;
+    }
+    if !matches!(
+        &ir.var(res_var).ty,
+        JType::Object(c) if c != "java/lang/Object" && c != "java/lang/Throwable"
+    ) {
+        return false;
+    }
+    if matches!(
+        ir.val(init_expr).op,
+        ValueOp::Phi { .. } | ValueOp::CaughtException { .. } | ValueOp::New { .. }
+    ) {
+        return false;
+    }
+    if !(ir.val(init_expr).bound_var.is_none() || ir.val(init_expr).bound_var == Some(res_var)) {
+        return false;
+    }
+    let mut init_counts = HashMap::new();
+    if ir.val(init_expr).bound_var == Some(res_var) {
+        for c in MethodIr::value_operands(&ir.val(init_expr).op) {
+            count_value_var_mentions(ir, c, &mut init_counts);
+        }
+    } else {
+        count_value_var_mentions(ir, init_expr, &mut init_counts);
+    }
+    init_counts.get(&res_var).copied().unwrap_or(0) == 0
+}
+
+fn is_catch_all_or_throwable(ct: &Option<String>) -> bool {
+    ct.is_none() || ct.as_deref() == Some("java/lang/Throwable")
+}
+
+fn try_match_jdk9_twr(
+    ir: &mut MethodIr,
+    prev_stmts: &[StmtId],
+    live_indices: &[usize],
+    try_rid: RegionId,
+    after_rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> Option<(Option<RegionId>, RegionId, Option<RegionId>)> {
+    let init_idx = *live_indices.last()?;
+    let init_sid = prev_stmts[init_idx];
+    let Stmt::AssignVar {
+        var: res_var,
+        value: init_expr,
+    } = ir.stmt(init_sid).stmt
+    else {
+        return None;
+    };
+    if !is_valid_twr_resource(ir, res_var, init_expr) {
+        return None;
+    }
+
+    let Region::TryCatch {
+        try_body,
+        catches,
+        finally_body: None,
+    } = ir.region(try_rid).clone()
+    else {
+        return None;
+    };
+    if catches.len() != 1 || !is_catch_all_or_throwable(&catches[0].catch_type) {
+        return None;
+    }
+    if !match_jdk9_twr_catch(ir, catches[0].body, res_var, catches[0].exception_var) {
+        return None;
+    }
+    if region_has_escaping_exit(ir, try_body, 0) || region_writes_var(ir, try_body, res_var) {
+        return None;
+    }
+
+    let (close_consumed_counts, rem_after_opt) = peel_leading_close(ir, after_rid, res_var)?;
+
+    // Verify `res_var` is NEVER referenced anywhere outside `(init_sid, try_rid, close_part)`!
+    let mut local_counts = close_consumed_counts;
+    count_stmt_var_mentions(ir, init_sid, &mut local_counts);
+    count_region_var_mentions(ir, try_rid, &mut local_counts);
+    if local_counts.get(&res_var).copied().unwrap_or(0)
+        != total_counts.get(&res_var).copied().unwrap_or(0)
+    {
+        return None;
+    }
+
+    let prefix = if init_idx > 0 {
+        Some(ir.alloc_region(Region::Block {
+            stmts: prev_stmts[..init_idx].to_vec(),
+        }))
+    } else {
+        None
+    };
+    let twr_reg = build_merged_twr(ir, res_var, init_expr, try_body);
+    Some((prefix, twr_reg, rem_after_opt))
+}
+
+fn try_match_jdk8_twr(
+    ir: &mut MethodIr,
+    prev_stmts: &[StmtId],
+    live_indices: &[usize],
+    try_rid: RegionId,
+    after_rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> Option<(Option<RegionId>, RegionId, Option<RegionId>)> {
+    let prim_idx = live_indices[live_indices.len() - 1];
+    let res_idx = live_indices[live_indices.len() - 2];
+    let prim_sid = prev_stmts[prim_idx];
+    let res_sid = prev_stmts[res_idx];
+
+    let Stmt::AssignVar {
+        var: primary_var,
+        value: prim_val,
+    } = ir.stmt(prim_sid).stmt
+    else {
+        return None;
+    };
+    if !matches!(ir.val(prim_val).op, ValueOp::Const(Literal::Null))
+        || ir.var(primary_var).ty != JType::java_lang_throwable()
+        || !matches!(ir.var(primary_var).kind, VarKind::Local | VarKind::Temp)
+    {
+        return None;
+    }
+
+    let Stmt::AssignVar {
+        var: res_var,
+        value: init_expr,
+    } = ir.stmt(res_sid).stmt
+    else {
+        return None;
+    };
+    if res_var == primary_var || !is_valid_twr_resource(ir, res_var, init_expr) {
+        return None;
+    }
+
+    // Outer try: `try { inner_try } catch (Throwable e2) { if (res != null) ... throw e2; }`
+    let Region::TryCatch {
+        try_body: outer_try_body,
+        catches: outer_catches,
+        finally_body: None,
+    } = ir.region(try_rid).clone()
+    else {
+        return None;
+    };
+    if outer_catches.len() != 1 || !is_catch_all_or_throwable(&outer_catches[0].catch_type) {
+        return None;
+    }
+
+    // Inner try: `try { real_body } catch (Throwable e1) { primary = e1; throw e1; }`
+    let Region::TryCatch {
+        try_body: real_body,
+        catches: inner_catches,
+        finally_body: None,
+    } = ir.region(outer_try_body).clone()
+    else {
+        return None;
+    };
+    if inner_catches.len() != 1 || !is_catch_all_or_throwable(&inner_catches[0].catch_type) {
+        return None;
+    }
+    if !match_jdk8_inner_catch(ir, inner_catches[0].body, primary_var, inner_catches[0].exception_var)
+    {
+        return None;
+    }
+    if !match_jdk8_outer_catch(
+        ir,
+        outer_catches[0].body,
+        res_var,
+        primary_var,
+        outer_catches[0].exception_var,
+    ) {
+        return None;
+    }
+    if region_has_escaping_exit(ir, real_body, 0) || region_writes_var(ir, real_body, res_var) {
+        return None;
+    }
+
+    let (close_consumed_counts, rem_after_opt) = peel_leading_close(ir, after_rid, res_var)?;
+
+    // Verify `primary_var` is unused in `real_body` and unused outside, AND `res_var` is unused outside!
+    let mut body_counts = HashMap::new();
+    count_region_var_mentions(ir, real_body, &mut body_counts);
+    if body_counts.get(&primary_var).copied().unwrap_or(0) != 0 {
+        return None;
+    }
+
+    let mut local_counts = close_consumed_counts;
+    count_stmt_var_mentions(ir, res_sid, &mut local_counts);
+    count_stmt_var_mentions(ir, prim_sid, &mut local_counts);
+    count_region_var_mentions(ir, try_rid, &mut local_counts);
+    if local_counts.get(&res_var).copied().unwrap_or(0)
+        != total_counts.get(&res_var).copied().unwrap_or(0)
+        || local_counts.get(&primary_var).copied().unwrap_or(0)
+            != total_counts.get(&primary_var).copied().unwrap_or(0)
+    {
+        return None;
+    }
+
+    let prefix = if res_idx > 0 {
+        Some(ir.alloc_region(Region::Block {
+            stmts: prev_stmts[..res_idx].to_vec(),
+        }))
+    } else {
+        None
+    };
+    let twr_reg = build_merged_twr(ir, res_var, init_expr, real_body);
+    Some((prefix, twr_reg, rem_after_opt))
+}
+
+fn build_merged_twr(
+    ir: &mut MethodIr,
+    res_var: VarId,
+    init_expr: ValueId,
+    try_body: RegionId,
+) -> RegionId {
+    // Collapse nested `try (R1 r1 = e1) { try (R2 r2 = e2) { body } }` into `try (R1 r1 = e1; R2 r2 = e2) { body }`!
+    if let Region::TryWithResources {
+        resources: inner_res,
+        try_body: inner_body,
+        catches,
+        finally_body: None,
+    } = ir.region(try_body).clone()
+    {
+        if catches.is_empty() {
+            let mut combined = Vec::with_capacity(1 + inner_res.len());
+            combined.push((res_var, init_expr));
+            combined.extend(inner_res);
+            return ir.alloc_region(Region::TryWithResources {
+                resources: combined,
+                try_body: inner_body,
+                catches: Vec::new(),
+                finally_body: None,
+            });
+        }
+    }
+    ir.alloc_region(Region::TryWithResources {
+        resources: vec![(res_var, init_expr)],
+        try_body,
+        catches: Vec::new(),
+        finally_body: None,
+    })
+}
+
+fn is_close_stmt(ir: &MethodIr, sid: StmtId, res_var: VarId) -> bool {
+    let Stmt::Eval(v) = ir.stmt(sid).stmt else {
+        return false;
+    };
+    matches!(
+        &ir.val(v).op,
+        ValueOp::Invoke {
+            name,
+            receiver: Some(r),
+            args,
+            ..
+        } if name == "close" && args.is_empty() && val_is_var(ir, *r, res_var)
+    )
+}
+
+fn is_single_close_region(ir: &MethodIr, rid: RegionId, res_var: VarId) -> bool {
+    match ir.region(rid) {
+        Region::Block { stmts } => {
+            let live: Vec<StmtId> = stmts
+                .iter()
+                .copied()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            live.len() == 1 && is_close_stmt(ir, live[0], res_var)
+        }
+        Region::Seq(items) => {
+            let live: Vec<RegionId> = items
+                .iter()
+                .copied()
+                .filter(|&r| !matches!(ir.region(r), Region::Empty))
+                .collect();
+            live.len() == 1 && is_single_close_region(ir, live[0], res_var)
+        }
+        _ => false,
+    }
+}
+
+fn is_null_check(ir: &MethodIr, cond: ValueId, target_var: VarId, expect_ne_null: bool) -> bool {
+    if ir.val(cond).bound_var.is_some() {
+        return false;
+    }
+    let ValueOp::Binary { op, lhs, rhs } = ir.val(cond).op else {
+        return false;
+    };
+    let expected_op = if expect_ne_null {
+        crate::ir::BinOp::Ne
+    } else {
+        crate::ir::BinOp::Eq
+    };
+    if op != expected_op {
+        return false;
+    }
+    (val_is_var(ir, lhs, target_var) && matches!(ir.val(rhs).op, ValueOp::Const(Literal::Null)))
+        || (val_is_var(ir, rhs, target_var)
+            && matches!(ir.val(lhs).op, ValueOp::Const(Literal::Null)))
+}
+
+fn is_suppressed_close_try(
+    ir: &MethodIr,
+    rid: RegionId,
+    res_var: VarId,
+    primary_var: VarId,
+) -> bool {
+    let Region::TryCatch {
+        try_body,
+        catches,
+        finally_body: None,
+    } = ir.region(rid)
+    else {
+        return false;
+    };
+    if catches.len() != 1 || !is_catch_all_or_throwable(&catches[0].catch_type) {
+        return false;
+    }
+    if !is_single_close_region(ir, *try_body, res_var) {
+        return false;
+    }
+    let sup_var = catches[0].exception_var;
+    is_single_add_suppressed_region(ir, catches[0].body, primary_var, sup_var)
+}
+
+fn is_single_add_suppressed_region(
+    ir: &MethodIr,
+    rid: RegionId,
+    primary_var: VarId,
+    sup_var: VarId,
+) -> bool {
+    match ir.region(rid) {
+        Region::Block { stmts } => {
+            let live: Vec<StmtId> = stmts
+                .iter()
+                .copied()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            if live.len() != 1 {
+                return false;
+            }
+            let Stmt::Eval(v) = ir.stmt(live[0]).stmt else {
+                return false;
+            };
+            matches!(
+                &ir.val(v).op,
+                ValueOp::Invoke {
+                    name,
+                    receiver: Some(r),
+                    args,
+                    ..
+                } if name == "addSuppressed"
+                    && args.len() == 1
+                    && val_is_var(ir, *r, primary_var)
+                    && val_is_var(ir, args[0], sup_var)
+            )
+        }
+        Region::Seq(items) => {
+            let live: Vec<RegionId> = items
+                .iter()
+                .copied()
+                .filter(|&r| !matches!(ir.region(r), Region::Empty))
+                .collect();
+            live.len() == 1 && is_single_add_suppressed_region(ir, live[0], primary_var, sup_var)
+        }
+        _ => false,
+    }
+}
+
+fn match_jdk9_twr_catch(
+    ir: &MethodIr,
+    catch_body: RegionId,
+    res_var: VarId,
+    ex_var: VarId,
+) -> bool {
+    let Region::Seq(items) = ir.region(catch_body) else {
+        return false;
+    };
+    let live: Vec<RegionId> = items
+        .iter()
+        .copied()
+        .filter(|&r| !matches!(ir.region(r), Region::Empty))
+        .collect();
+    if live.len() != 2 {
+        return false;
+    }
+    let matches_close_part = match ir.region(live[0]) {
+        Region::TryCatch { .. } => is_suppressed_close_try(ir, live[0], res_var, ex_var),
+        Region::If {
+            cond,
+            then_region,
+            else_region: None,
+        } => {
+            is_null_check(ir, *cond, res_var, true)
+                && is_suppressed_close_try(ir, *then_region, res_var, ex_var)
+        }
+        _ => false,
+    };
+    let matches_rethrow = matches!(ir.region(live[1]), Region::Throw(v) if val_is_var(ir, *v, ex_var));
+    matches_close_part && matches_rethrow
+}
+
+fn match_jdk8_inner_catch(
+    ir: &MethodIr,
+    catch_body: RegionId,
+    primary_var: VarId,
+    ex_var: VarId,
+) -> bool {
+    let Region::Seq(items) = ir.region(catch_body) else {
+        return false;
+    };
+    let live: Vec<RegionId> = items
+        .iter()
+        .copied()
+        .filter(|&r| !matches!(ir.region(r), Region::Empty))
+        .collect();
+    if live.len() != 2 {
+        return false;
+    }
+    let assigns_primary = match ir.region(live[0]) {
+        Region::Block { stmts } => {
+            let ls: Vec<StmtId> = stmts
+                .iter()
+                .copied()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            ls.len() == 1
+                && matches!(
+                    ir.stmt(ls[0]).stmt,
+                    Stmt::AssignVar { var, value } if var == primary_var && val_is_var(ir, value, ex_var)
+                )
+        }
+        _ => false,
+    };
+    let rethrows = matches!(ir.region(live[1]), Region::Throw(v) if val_is_var(ir, *v, ex_var));
+    assigns_primary && rethrows
+}
+
+fn match_jdk8_outer_catch(
+    ir: &MethodIr,
+    catch_body: RegionId,
+    res_var: VarId,
+    primary_var: VarId,
+    ex_var: VarId,
+) -> bool {
+    let Region::Seq(items) = ir.region(catch_body) else {
+        return false;
+    };
+    let live: Vec<RegionId> = items
+        .iter()
+        .copied()
+        .filter(|&r| !matches!(ir.region(r), Region::Empty))
+        .collect();
+    if live.len() != 2 {
+        return false;
+    }
+    let matches_branch = |inner: RegionId| -> bool {
+        let Region::If {
+            cond,
+            then_region,
+            else_region: Some(else_r),
+        } = ir.region(inner)
+        else {
+            return false;
+        };
+        if is_null_check(ir, *cond, primary_var, false) {
+            is_single_close_region(ir, *then_region, res_var)
+                && is_suppressed_close_try(ir, *else_r, res_var, primary_var)
+        } else if is_null_check(ir, *cond, primary_var, true) {
+            is_suppressed_close_try(ir, *then_region, res_var, primary_var)
+                && is_single_close_region(ir, *else_r, res_var)
+        } else {
+            false
+        }
+    };
+    let matches_close_part = match ir.region(live[0]) {
+        Region::If {
+            cond,
+            then_region,
+            else_region: None,
+        } if is_null_check(ir, *cond, res_var, true) => matches_branch(*then_region),
+        _ => matches_branch(live[0]),
+    };
+    let rethrows = matches!(ir.region(live[1]), Region::Throw(v) if val_is_var(ir, *v, ex_var));
+    matches_close_part && rethrows
+}
+
+fn peel_leading_close(
+    ir: &mut MethodIr,
+    rid: RegionId,
+    res_var: VarId,
+) -> Option<(HashMap<VarId, usize>, Option<RegionId>)> {
+    match ir.region(rid).clone() {
+        Region::Block { stmts } => {
+            let first_pos = stmts
+                .iter()
+                .position(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))?;
+            if !is_close_stmt(ir, stmts[first_pos], res_var) {
+                return None;
+            }
+            let mut counts = HashMap::new();
+            count_stmt_var_mentions(ir, stmts[first_pos], &mut counts);
+            let rem = if first_pos + 1 < stmts.len() {
+                Some(ir.alloc_region(Region::Block {
+                    stmts: stmts[first_pos + 1..].to_vec(),
+                }))
+            } else {
+                None
+            };
+            Some((counts, rem))
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region: None,
+        } if is_null_check(ir, cond, res_var, true)
+            && is_single_close_region(ir, then_region, res_var) =>
+        {
+            let mut counts = HashMap::new();
+            count_region_var_mentions(ir, rid, &mut counts);
+            Some((counts, None))
+        }
+        Region::Seq(mut items) => {
+            let first_idx = items
+                .iter()
+                .position(|&r| !matches!(ir.region(r), Region::Empty))?;
+            let (counts, rem_first) = peel_leading_close(ir, items[first_idx], res_var)?;
+            let mut rest = Vec::with_capacity(items.len());
+            if let Some(rf) = rem_first {
+                rest.push(rf);
+            }
+            rest.extend(items.drain(first_idx + 1..));
+            let rem = match rest.len() {
+                0 => None,
+                1 => Some(rest[0]),
+                _ => Some(ir.alloc_region(Region::Seq(rest))),
+            };
+            Some((counts, rem))
+        }
+        _ => None,
+    }
+}
+
+fn region_has_escaping_exit(ir: &MethodIr, rid: RegionId, break_depth: usize) -> bool {
+    match ir.region(rid) {
+        Region::Return(_) => true,
+        Region::Break(None) | Region::Continue(None) => break_depth == 0,
+        Region::Break(Some(_)) | Region::Continue(Some(_)) => true,
+        Region::Seq(items) => items
+            .iter()
+            .any(|&r| region_has_escaping_exit(ir, r, break_depth)),
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            region_has_escaping_exit(ir, *then_region, break_depth)
+                || else_region.map_or(false, |e| region_has_escaping_exit(ir, e, break_depth))
+        }
+        Region::Loop { body, .. } => region_has_escaping_exit(ir, *body, break_depth + 1),
+        Region::Switch { cases, .. } => cases
+            .iter()
+            .any(|c| region_has_escaping_exit(ir, c.body, break_depth + 1)),
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        }
+        | Region::TryWithResources {
+            try_body,
+            catches,
+            finally_body,
+            ..
+        } => {
+            region_has_escaping_exit(ir, *try_body, break_depth)
+                || catches
+                    .iter()
+                    .any(|c| region_has_escaping_exit(ir, c.body, break_depth))
+                || finally_body.map_or(false, |f| region_has_escaping_exit(ir, f, break_depth))
+        }
+        Region::Synchronized { body, .. } | Region::LabeledBlock { body, .. } => {
+            region_has_escaping_exit(ir, *body, break_depth)
+        }
+        _ => false,
+    }
+}
+
+/// Fuse `try (Res r = init) { ... rv = expr; } return rv;` -> `try (Res r = init) { ... return expr; }`
+/// when `rv` is a single-use temp local matching the method return type.
+fn try_fuse_twr_trailing_return(
+    ir: &mut MethodIr,
+    twr_slot: &mut RegionId,
+    next_rid: RegionId,
+    total_counts: &HashMap<VarId, usize>,
+) -> bool {
+    let Region::Return(Some(ret_v)) = ir.region(next_rid).clone() else {
+        return false;
+    };
+    let Some(rv) = val_as_var(ir, ret_v) else {
+        return false;
+    };
+    if !matches!(ir.var(rv).kind, VarKind::Local | VarKind::Temp)
+        || ir.var(rv).ty != ir.return_type
+        || total_counts.get(&rv).copied().unwrap_or(0) != 2
+    {
+        return false;
+    }
+    let Region::TryWithResources {
+        resources,
+        try_body,
+        catches,
+        finally_body: None,
+    } = ir.region(*twr_slot).clone()
+    else {
+        return false;
+    };
+    if !catches.is_empty() {
+        return false;
+    }
+    let Some((new_body, ret_expr)) = replace_trailing_var_assign_with_return(ir, try_body, rv)
+    else {
+        return false;
+    };
+    let _ = ret_expr;
+    *twr_slot = ir.alloc_region(Region::TryWithResources {
+        resources,
+        try_body: new_body,
+        catches,
+        finally_body: None,
+    });
+    true
+}
+
+fn replace_trailing_var_assign_with_return(
+    ir: &mut MethodIr,
+    rid: RegionId,
+    target_var: VarId,
+) -> Option<(RegionId, ValueId)> {
+    match ir.region(rid).clone() {
+        Region::Block { mut stmts } => {
+            let last_pos = stmts
+                .iter()
+                .rposition(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))?;
+            let Stmt::AssignVar { var, value } = ir.stmt(stmts[last_pos]).stmt else {
+                return None;
+            };
+            if var != target_var
+                || ir.val(value).ty != ir.var(target_var).ty
+                || matches!(
+                    ir.val(value).op,
+                    ValueOp::Phi { .. } | ValueOp::CaughtException { .. } | ValueOp::New { .. }
+                )
+            {
+                return None;
+            }
+            if ir.val(value).bound_var == Some(target_var) {
+                ir.val_mut(value).bound_var = None;
+            }
+            stmts.truncate(last_pos);
+            let ret_r = ir.alloc_region(Region::Return(Some(value)));
+            let new_r = if stmts.is_empty() {
+                ret_r
+            } else {
+                let blk = ir.alloc_region(Region::Block { stmts });
+                ir.alloc_region(Region::Seq(vec![blk, ret_r]))
+            };
+            Some((new_r, value))
+        }
+        Region::Seq(mut items) => {
+            let last_pos = items
+                .iter()
+                .rposition(|&r| !matches!(ir.region(r), Region::Empty))?;
+            let (new_last, val) =
+                replace_trailing_var_assign_with_return(ir, items[last_pos], target_var)?;
+            items[last_pos] = new_last;
+            Some((ir.alloc_region(Region::Seq(items)), val))
+        }
+        _ => None,
+    }
+}
+
+/// Recover clean `try { ... } [catch ...] finally { stmt; }` from javac's duplicated catch-all
+/// `try { ... } catch (Throwable e0) { stmt; throw e0; } stmt;` pattern (e.g. `lock.unlock()`,
+/// `stream.close()`, or `static final` field initialization in `<clinit>`).
+fn recover_simple_finally(ir: &mut MethodIr, rid: RegionId) -> RegionId {
+    match ir.region(rid).clone() {
+        Region::Seq(items) => {
+            let mapped: Vec<RegionId> = items
+                .into_iter()
+                .map(|r| recover_simple_finally(ir, r))
+                .collect();
+            let mut out = Vec::with_capacity(mapped.len());
+            let mut i = 0;
+            while i < mapped.len() {
+                if i + 1 < mapped.len() {
+                    if let Some((merged_try, rem_opt)) =
+                        try_match_simple_finally(ir, mapped[i], mapped[i + 1])
+                    {
+                        out.push(merged_try);
+                        if let Some(rem) = rem_opt {
+                            out.push(rem);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.push(mapped[i]);
+                i += 1;
+            }
+            match out.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => out[0],
+                _ => ir.alloc_region(Region::Seq(out)),
+            }
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = recover_simple_finally(ir, then_region);
+            let e = else_region.map(|er| recover_simple_finally(ir, er));
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Loop { label, kind, body } => {
+            let b = recover_simple_finally(ir, body);
+            ir.alloc_region(Region::Loop {
+                label,
+                kind,
+                body: b,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = recover_simple_finally(ir, c.body);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::TryCatch {
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = recover_simple_finally(ir, try_body);
+            for c in &mut catches {
+                c.body = recover_simple_finally(ir, c.body);
+            }
+            let fb = finally_body.map(|f| recover_simple_finally(ir, f));
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::TryWithResources {
+            resources,
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = recover_simple_finally(ir, try_body);
+            for c in &mut catches {
+                c.body = recover_simple_finally(ir, c.body);
+            }
+            let fb = finally_body.map(|f| recover_simple_finally(ir, f));
+            ir.alloc_region(Region::TryWithResources {
+                resources,
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::Synchronized { monitor, body } => {
+            let b = recover_simple_finally(ir, body);
+            ir.alloc_region(Region::Synchronized { monitor, body: b })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = recover_simple_finally(ir, body);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        _ => rid,
+    }
+}
+
+fn try_match_simple_finally(
+    ir: &mut MethodIr,
+    try_rid: RegionId,
+    after_rid: RegionId,
+) -> Option<(RegionId, Option<RegionId>)> {
+    let Region::TryCatch {
+        try_body,
+        catches,
+        finally_body: None,
+    } = ir.region(try_rid).clone()
+    else {
+        return None;
+    };
+    if catches.len() != 1 || catches[0].catch_type.is_some() {
+        return None;
+    }
+    // Extract single statement `fin_sid` followed by `throw e0;` inside `catches[0].body`
+    let ex_var = catches[0].exception_var;
+    let fin_sid = extract_single_stmt_before_rethrow(ir, catches[0].body, ex_var)?;
+
+    // Only match if `try_body` has no escaping return/break/continue (so we never double-execute `finally`!)
+    // EXCEPT allow `PutStatic` in `<clinit>` when every branch in an inner `TryCatch` ends with the same `PutStatic`!
+    let (norm_sid, rem_opt) = peel_first_stmt_from_region(ir, after_rid)?;
+
+    // Case 1: Identical single-statement `finally` (e.g. `lock.unlock();`, `stream.close();`, `PutStatic(F, v)`)
+    if !region_has_escaping_exit(ir, try_body, 0) && stmts_structurally_equal(ir, fin_sid, norm_sid)
+    {
+        let fin_reg = ir.alloc_region(Region::Block {
+            stmts: vec![fin_sid],
+        });
+        let merged = if let Region::TryCatch {
+            try_body: inner_tb,
+            catches: inner_catches,
+            finally_body: None,
+        } = ir.region(try_body).clone()
+        {
+            ir.alloc_region(Region::TryCatch {
+                try_body: inner_tb,
+                catches: inner_catches,
+                finally_body: Some(fin_reg),
+            })
+        } else {
+            ir.alloc_region(Region::TryCatch {
+                try_body,
+                catches: Vec::new(),
+                finally_body: Some(fin_reg),
+            })
+        };
+        return Some((merged, rem_opt));
+    }
+
+    // Case 2: `<clinit>` `static final` `PutStatic(owner, field, var)` where inner `TryCatch` catch
+    // branches also end with `PutStatic(owner, field, rhs)` after assigning `var = rhs` (e.g. `LdapURL`!)
+    if ir.is_clinit {
+        if let Stmt::PutStatic {
+            owner: fo,
+            name: fnm,
+            value: fv,
+            ..
+        } = ir.stmt(fin_sid).stmt.clone()
+        {
+            if let Some(fvar) = val_as_var(ir, fv) {
+                let norm_matches = matches!(
+                    &ir.stmt(norm_sid).stmt,
+                    Stmt::PutStatic { owner, name, .. } if *owner == fo && *name == fnm
+                );
+                if norm_matches {
+                    if let Region::TryCatch {
+                        try_body: inner_tb,
+                        catches: mut inner_catches,
+                        finally_body: None,
+                    } = ir.region(try_body).clone()
+                    {
+                        let mut ok = !region_has_escaping_exit(ir, inner_tb, 0);
+                        for c in &mut inner_catches {
+                            if let Some(stripped) =
+                                strip_trailing_putstatic_and_return(ir, c.body, &fo, &fnm)
+                            {
+                                c.body = stripped;
+                            }
+                            if region_has_escaping_exit(ir, c.body, 0) {
+                                ok = false;
+                            }
+                        }
+                        if ok {
+                            let _ = fvar;
+                            let fin_reg = ir.alloc_region(Region::Block {
+                                stmts: vec![fin_sid],
+                            });
+                            let merged = ir.alloc_region(Region::TryCatch {
+                                try_body: inner_tb,
+                                catches: inner_catches,
+                                finally_body: Some(fin_reg),
+                            });
+                            return Some((merged, rem_opt));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_single_stmt_before_rethrow(
+    ir: &MethodIr,
+    rid: RegionId,
+    ex_var: VarId,
+) -> Option<StmtId> {
+    let Region::Seq(items) = ir.region(rid) else {
+        return None;
+    };
+    let live: Vec<RegionId> = items
+        .iter()
+        .copied()
+        .filter(|&r| !matches!(ir.region(r), Region::Empty))
+        .collect();
+    if live.len() != 2 {
+        return None;
+    }
+    if !matches!(ir.region(live[1]), Region::Throw(v) if val_is_var(ir, *v, ex_var)) {
+        return None;
+    }
+    let Region::Block { stmts } = ir.region(live[0]) else {
+        return None;
+    };
+    let ls: Vec<StmtId> = stmts
+        .iter()
+        .copied()
+        .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+        .collect();
+    if ls.len() == 1 {
+        Some(ls[0])
+    } else {
+        None
+    }
+}
+
+fn peel_first_stmt_from_region(
+    ir: &mut MethodIr,
+    rid: RegionId,
+) -> Option<(StmtId, Option<RegionId>)> {
+    match ir.region(rid).clone() {
+        Region::Block { stmts } => {
+            let pos = stmts
+                .iter()
+                .position(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))?;
+            let first = stmts[pos];
+            let rem = if pos + 1 < stmts.len() {
+                Some(ir.alloc_region(Region::Block {
+                    stmts: stmts[pos + 1..].to_vec(),
+                }))
+            } else {
+                None
+            };
+            Some((first, rem))
+        }
+        Region::Seq(mut items) => {
+            let pos = items
+                .iter()
+                .position(|&r| !matches!(ir.region(r), Region::Empty))?;
+            let (first, rem_first) = peel_first_stmt_from_region(ir, items[pos])?;
+            let mut rest = Vec::with_capacity(items.len());
+            if let Some(rf) = rem_first {
+                rest.push(rf);
+            }
+            rest.extend(items.drain(pos + 1..));
+            let rem = match rest.len() {
+                0 => None,
+                1 => Some(rest[0]),
+                _ => Some(ir.alloc_region(Region::Seq(rest))),
+            };
+            Some((first, rem))
+        }
+        _ => None,
+    }
+}
+
+fn strip_trailing_putstatic_and_return(
+    ir: &mut MethodIr,
+    rid: RegionId,
+    owner: &str,
+    name: &str,
+) -> Option<RegionId> {
+    match ir.region(rid).clone() {
+        Region::Block { mut stmts } => {
+            let pos = stmts
+                .iter()
+                .rposition(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))?;
+            if matches!(
+                &ir.stmt(stmts[pos]).stmt,
+                Stmt::PutStatic { owner: o, name: n, .. } if o == owner && n == name
+            ) {
+                stmts.truncate(pos);
+                Some(if stmts.is_empty() {
+                    ir.alloc_region(Region::Empty)
+                } else {
+                    ir.alloc_region(Region::Block { stmts })
+                })
+            } else {
+                None
+            }
+        }
+        Region::Seq(mut items) => {
+            while items
+                .last()
+                .map_or(false, |&r| matches!(ir.region(r), Region::Empty | Region::Return(None)))
+            {
+                items.pop();
+            }
+            let last = items.pop()?;
+            let stripped = strip_trailing_putstatic_and_return(ir, last, owner, name)?;
+            if !matches!(ir.region(stripped), Region::Empty) {
+                items.push(stripped);
+            }
+            Some(match items.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => items[0],
+                _ => ir.alloc_region(Region::Seq(items)),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn values_structurally_equal(ir: &MethodIr, a: ValueId, b: ValueId, depth: usize) -> bool {
+    if a == b {
+        return true;
+    }
+    if depth > 8 {
+        return false;
+    }
+    if let (Some(va), Some(vb)) = (val_as_var(ir, a), val_as_var(ir, b)) {
+        return va == vb;
+    }
+    if ir.val(a).bound_var.is_some() || ir.val(b).bound_var.is_some() {
+        return false;
+    }
+    match (&ir.val(a).op, &ir.val(b).op) {
+        (ValueOp::Param { slot: sa, is_this: ta }, ValueOp::Param { slot: sb, is_this: tb }) => {
+            sa == sb && ta == tb
+        }
+        (ValueOp::Const(la), ValueOp::Const(lb)) => la == lb,
+        (
+            ValueOp::GetStatic {
+                owner: oa,
+                name: na,
+                ..
+            },
+            ValueOp::GetStatic {
+                owner: ob,
+                name: nb,
+                ..
+            },
+        ) => oa == ob && na == nb,
+        (
+            ValueOp::GetField {
+                object: obja,
+                owner: oa,
+                name: na,
+                ..
+            },
+            ValueOp::GetField {
+                object: objb,
+                owner: ob,
+                name: nb,
+                ..
+            },
+        ) => oa == ob && na == nb && values_structurally_equal(ir, *obja, *objb, depth + 1),
+        (
+            ValueOp::Invoke {
+                kind: ka,
+                owner: oa,
+                name: na,
+                receiver: ra,
+                args: aa,
+                ..
+            },
+            ValueOp::Invoke {
+                kind: kb,
+                owner: ob,
+                name: nb,
+                receiver: rb,
+                args: ab,
+                ..
+            },
+        ) => {
+            ka == kb
+                && oa == ob
+                && na == nb
+                && aa.len() == ab.len()
+                && match (ra, rb) {
+                    (Some(x), Some(y)) => values_structurally_equal(ir, *x, *y, depth + 1),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(&x, &y)| values_structurally_equal(ir, x, y, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn stmts_structurally_equal(ir: &MethodIr, a: StmtId, b: StmtId) -> bool {
+    match (&ir.stmt(a).stmt, &ir.stmt(b).stmt) {
+        (Stmt::Eval(va), Stmt::Eval(vb)) => values_structurally_equal(ir, *va, *vb, 0),
+        (
+            Stmt::PutStatic {
+                owner: oa,
+                name: na,
+                value: va,
+                ..
+            },
+            Stmt::PutStatic {
+                owner: ob,
+                name: nb,
+                value: vb,
+                ..
+            },
+        ) => oa == ob && na == nb && values_structurally_equal(ir, *va, *vb, 0),
+        (
+            Stmt::PutField {
+                object: obja,
+                owner: oa,
+                name: na,
+                value: va,
+                ..
+            },
+            Stmt::PutField {
+                object: objb,
+                owner: ob,
+                name: nb,
+                value: vb,
+                ..
+            },
+        ) => {
+            oa == ob
+                && na == nb
+                && values_structurally_equal(ir, *obja, *objb, 0)
+                && values_structurally_equal(ir, *va, *vb, 0)
+        }
+        (Stmt::AssignVar { var: va, value: ea }, Stmt::AssignVar { var: vb, value: eb }) => {
+            va == vb && values_structurally_equal(ir, *ea, *eb, 0)
+        }
+        (
+            Stmt::ArrayStore {
+                array: aa,
+                index: ia,
+                value: va,
+                ..
+            },
+            Stmt::ArrayStore {
+                array: ab,
+                index: ib,
+                value: vb,
+                ..
+            },
+        ) => {
+            values_structurally_equal(ir, *aa, *ab, 0)
+                && values_structurally_equal(ir, *ia, *ib, 0)
+                && values_structurally_equal(ir, *va, *vb, 0)
+        }
+        _ => false,
+    }
+}
+
+fn has_continue_targeting(
+    ir: &MethodIr,
+    rid: RegionId,
+    loop_label: Option<u32>,
+    is_direct_loop: bool,
+) -> bool {
+    match ir.region(rid) {
+        Region::Continue(None) => is_direct_loop,
+        Region::Continue(Some(l)) => loop_label == Some(*l),
+        Region::Seq(items) => items
+            .iter()
+            .any(|&r| has_continue_targeting(ir, r, loop_label, is_direct_loop)),
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            has_continue_targeting(ir, *then_region, loop_label, is_direct_loop)
+                || else_region.map_or(false, |e| {
+                    has_continue_targeting(ir, e, loop_label, is_direct_loop)
+                })
+        }
+        Region::Loop { body, .. } => has_continue_targeting(ir, *body, loop_label, false),
+        Region::Switch { cases, .. } => cases
+            .iter()
+            .any(|c| has_continue_targeting(ir, c.body, loop_label, is_direct_loop)),
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        } => {
+            has_continue_targeting(ir, *try_body, loop_label, is_direct_loop)
+                || catches
+                    .iter()
+                    .any(|c| has_continue_targeting(ir, c.body, loop_label, is_direct_loop))
+                || finally_body.map_or(false, |f| {
+                    has_continue_targeting(ir, f, loop_label, is_direct_loop)
+                })
+        }
+        Region::Synchronized { body, .. } | Region::LabeledBlock { body, .. } => {
+            has_continue_targeting(ir, *body, loop_label, is_direct_loop)
+        }
+        _ => false,
+    }
+}
+
+/// Remove unreachable statements after abrupt transfers (`return`/`throw`/`break`/`continue`)
+/// so `javac` never rejects the emitted code with `error: unreachable statement`.
+fn prune_unreachable_and_empty(ir: &mut MethodIr, rid: RegionId) -> RegionId {
+    let reg = ir.region(rid).clone();
+    match reg {
+        Region::Seq(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for r in items {
+                let p = prune_unreachable_and_empty(ir, r);
+                if matches!(ir.region(p), Region::Empty) {
+                    continue;
+                }
+                let exits = region_always_exits(ir, p);
+                out.push(p);
+                if exits {
+                    break;
+                }
+            }
+            // JLS §8.7: `return;` is forbidden in `static { ... }` (`<clinit>`).
+            // Rewrite `if (cond) { ... return; } rest;` -> `if (cond) { ... } else { rest; }`
+            // (or `if (!cond) { rest; }` when `then` was solely `return;`)!
+            if ir.is_clinit && out.len() >= 2 {
+                let mut idx = out.len() - 1;
+                while idx > 0 {
+                    idx -= 1;
+                    if let Region::If {
+                        cond,
+                        then_region,
+                        else_region: None,
+                    } = ir.region(out[idx]).clone()
+                    {
+                        if region_ends_with_void_return(ir, then_region) {
+                            let tail_items: Vec<RegionId> = out.drain((idx + 1)..).collect();
+                            let tail_reg = if tail_items.len() == 1 {
+                                tail_items[0]
+                            } else {
+                                ir.alloc_region(Region::Seq(tail_items))
+                            };
+                            let stripped_then = strip_tail_void_return(ir, then_region);
+                            let new_if = if matches!(ir.region(stripped_then), Region::Empty) {
+                                let neg = negate_condition(ir, cond);
+                                ir.alloc_region(Region::If {
+                                    cond: neg,
+                                    then_region: tail_reg,
+                                    else_region: None,
+                                })
+                            } else {
+                                ir.alloc_region(Region::If {
+                                    cond,
+                                    then_region: stripped_then,
+                                    else_region: Some(tail_reg),
+                                })
+                            };
+                            out[idx] = new_if;
+                        }
+                    }
+                }
+            }
+            match out.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => out[0],
+                _ => ir.alloc_region(Region::Seq(out)),
+            }
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = prune_unreachable_and_empty(ir, then_region);
+            let e = else_region
+                .map(|er| prune_unreachable_and_empty(ir, er))
+                .filter(|&er| !matches!(ir.region(er), Region::Empty));
+            // Fold dead constant branches (e.g. `if (null == null)` in JDK 8 try-with-resources!)
+            if let Some(const_b) = eval_const_bool(ir, cond) {
+                return if const_b {
+                    t
+                } else {
+                    e.unwrap_or_else(|| ir.alloc_region(Region::Empty))
+                };
+            }
+            // Flip `if (cond) {} else { body }` -> `if (!cond) { body }`
+            if matches!(ir.region(t), Region::Empty) {
+                if let Some(er) = e {
+                    let neg = negate_condition(ir, cond);
+                    return ir.alloc_region(Region::If {
+                        cond: neg,
+                        then_region: er,
+                        else_region: None,
+                    });
+                }
+            }
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Loop { label, kind, body } => {
+            let b = prune_unreachable_and_empty(ir, body);
+            ir.alloc_region(Region::Loop {
+                label,
+                kind,
+                body: b,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = prune_unreachable_and_empty(ir, c.body);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::TryCatch {
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = prune_unreachable_and_empty(ir, try_body);
+            for c in &mut catches {
+                c.body = prune_unreachable_and_empty(ir, c.body);
+            }
+            let fb = finally_body.map(|f| prune_unreachable_and_empty(ir, f));
+            // Strip trivial no-op `try { body } catch (Throwable t) { throw t; }`!
+            if fb.is_none()
+                && catches.len() == 1
+                && is_catch_all_or_throwable(&catches[0].catch_type)
+                && is_only_rethrow(ir, catches[0].body, catches[0].exception_var)
+            {
+                return tb;
+            }
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::TryWithResources {
+            resources,
+            try_body,
+            mut catches,
+            finally_body,
+        } => {
+            let tb = prune_unreachable_and_empty(ir, try_body);
+            for c in &mut catches {
+                c.body = prune_unreachable_and_empty(ir, c.body);
+            }
+            let fb = finally_body.map(|f| prune_unreachable_and_empty(ir, f));
+            ir.alloc_region(Region::TryWithResources {
+                resources,
+                try_body: tb,
+                catches,
+                finally_body: fb,
+            })
+        }
+        Region::Synchronized { monitor, body } => {
+            let b = prune_unreachable_and_empty(ir, body);
+            ir.alloc_region(Region::Synchronized { monitor, body: b })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = prune_unreachable_and_empty(ir, body);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        _ => rid,
+    }
+}
+
+fn is_only_rethrow(ir: &MethodIr, rid: RegionId, ex_var: VarId) -> bool {
+    match ir.region(rid) {
+        Region::Throw(v) => val_is_var(ir, *v, ex_var),
+        Region::Seq(items) => {
+            let live: Vec<RegionId> = items
+                .iter()
+                .copied()
+                .filter(|&r| !matches!(ir.region(r), Region::Empty))
+                .collect();
+            live.len() == 1 && is_only_rethrow(ir, live[0], ex_var)
+        }
+        _ => false,
+    }
+}
+
+fn eval_const_bool(ir: &MethodIr, cond: ValueId) -> Option<bool> {
+    if ir.val(cond).bound_var.is_some() {
+        return None;
+    }
+    match ir.val(cond).op {
+        ValueOp::Const(Literal::Bool(b)) => Some(b),
+        ValueOp::Const(Literal::Int(n)) => Some(n != 0),
+        ValueOp::Unary {
+            op: crate::ir::UnaryOp::Not,
+            operand,
+        } => eval_const_bool(ir, operand).map(|b| !b),
+        ValueOp::Binary { op, lhs, rhs } => {
+            if ir.val(lhs).bound_var.is_some() || ir.val(rhs).bound_var.is_some() {
+                return None;
+            }
+            match (&ir.val(lhs).op, &ir.val(rhs).op) {
+                (ValueOp::Const(Literal::Null), ValueOp::Const(Literal::Null)) => match op {
+                    crate::ir::BinOp::Eq => Some(true),
+                    crate::ir::BinOp::Ne => Some(false),
+                    _ => None,
+                },
+                (ValueOp::Const(Literal::Bool(a)), ValueOp::Const(Literal::Bool(b))) => match op {
+                    crate::ir::BinOp::Eq => Some(a == b),
+                    crate::ir::BinOp::Ne => Some(a != b),
+                    crate::ir::BinOp::LogAnd | crate::ir::BinOp::BitAnd => Some(*a && *b),
+                    crate::ir::BinOp::LogOr | crate::ir::BinOp::BitOr => Some(*a || *b),
+                    crate::ir::BinOp::BitXor => Some(a != b),
+                    _ => None,
+                },
+                (ValueOp::Const(Literal::Int(a)), ValueOp::Const(Literal::Int(b))) => match op {
+                    crate::ir::BinOp::Eq => Some(a == b),
+                    crate::ir::BinOp::Ne => Some(a != b),
+                    crate::ir::BinOp::Lt => Some(a < b),
+                    crate::ir::BinOp::Le => Some(a <= b),
+                    crate::ir::BinOp::Gt => Some(a > b),
+                    crate::ir::BinOp::Ge => Some(a >= b),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn region_ends_with_void_return(ir: &MethodIr, rid: RegionId) -> bool {
+    match ir.region(rid) {
+        Region::Return(None) => true,
+        Region::Seq(items) => items
+            .last()
+            .map_or(false, |&r| region_ends_with_void_return(ir, r)),
+        _ => false,
+    }
+}
+
+fn strip_tail_void_return(ir: &mut MethodIr, rid: RegionId) -> RegionId {
+    match ir.region(rid).clone() {
+        Region::Return(None) => ir.alloc_region(Region::Empty),
+        Region::Seq(mut items) => {
+            if let Some(last) = items.pop() {
+                let stripped = strip_tail_void_return(ir, last);
+                if !matches!(ir.region(stripped), Region::Empty) {
+                    items.push(stripped);
+                }
+            }
+            match items.len() {
+                0 => ir.alloc_region(Region::Empty),
+                1 => items[0],
+                _ => ir.alloc_region(Region::Seq(items)),
+            }
+        }
+        _ => rid,
+    }
+}
+
+pub fn region_always_exits(ir: &MethodIr, rid: RegionId) -> bool {
+    match ir.region(rid) {
+        Region::Return(_) | Region::Throw(_) | Region::Break(_) | Region::Continue(_) => true,
+        Region::Seq(items) => items.iter().any(|&r| region_always_exits(ir, r)),
+        Region::If {
+            then_region,
+            else_region: Some(else_r),
+            ..
+        } => region_always_exits(ir, *then_region) && region_always_exits(ir, *else_r),
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        }
+        | Region::TryWithResources {
+            try_body,
+            catches,
+            finally_body,
+            ..
+        } => {
+            if finally_body.map_or(false, |f| region_always_exits(ir, f)) {
+                return true;
+            }
+            region_always_exits(ir, *try_body)
+                && catches.iter().all(|c| region_always_exits(ir, c.body))
+        }
+        Region::Synchronized { body, .. } => region_always_exits(ir, *body),
+        Region::Loop {
+            label,
+            kind: LoopKind::Infinite,
+            body,
+        } => !has_break_targeting(ir, *body, *label, true),
+        Region::Switch { label, cases, .. } => {
+            cases.iter().any(|c| c.is_default)
+                && cases.iter().all(|c| region_always_exits(ir, c.body))
+                && !cases
+                    .iter()
+                    .any(|c| has_break_targeting(ir, c.body, *label, true))
+        }
+        _ => false,
+    }
+}
+
+fn has_break_targeting(
+    ir: &MethodIr,
+    rid: RegionId,
+    target_label: Option<u32>,
+    is_direct_breakable: bool,
+) -> bool {
+    match ir.region(rid) {
+        Region::Break(None) => is_direct_breakable,
+        Region::Break(Some(l)) => target_label == Some(*l),
+        Region::Seq(items) => items
+            .iter()
+            .any(|&r| has_break_targeting(ir, r, target_label, is_direct_breakable)),
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            has_break_targeting(ir, *then_region, target_label, is_direct_breakable)
+                || else_region.map_or(false, |e| {
+                    has_break_targeting(ir, e, target_label, is_direct_breakable)
+                })
+        }
+        Region::Loop { body, .. } => has_break_targeting(ir, *body, target_label, false),
+        Region::Switch { cases, .. } => cases
+            .iter()
+            .any(|c| has_break_targeting(ir, c.body, target_label, false)),
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        }
+        | Region::TryWithResources {
+            try_body,
+            catches,
+            finally_body,
+            ..
+        } => {
+            has_break_targeting(ir, *try_body, target_label, is_direct_breakable)
+                || catches
+                    .iter()
+                    .any(|c| has_break_targeting(ir, c.body, target_label, is_direct_breakable))
+                || finally_body.map_or(false, |f| {
+                    has_break_targeting(ir, f, target_label, is_direct_breakable)
+                })
+        }
+        Region::Synchronized { body, .. } | Region::LabeledBlock { body, .. } => {
+            has_break_targeting(ir, *body, target_label, is_direct_breakable)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cfg::rebuild_cfg_edges;
+    use crate::ir::BinOp;
+
+    #[test]
+    fn irreducible_cfg_uses_state_machine_fallback() {
+        // Construct a classic 2-entry irreducible cycle:
+        // B0: if (p0) goto B1 else goto B2
+        // B1: goto B2
+        // B2: if (p0) goto B1 else return 1
+        let mut ir = MethodIr::new(
+            "Irred".to_string(),
+            Some("java/lang/Object".to_string()),
+            "test".to_string(),
+            true,
+            vec![JType::Boolean],
+            JType::Int,
+            1,
+        );
+        let pvar = ir.alloc_var("p0".to_string(), JType::Boolean, VarKind::Param, Some(0), false);
+        ir.param_vars.push(pvar);
+        let cond = ir.alloc_value(JType::Boolean, ValueOp::Var(pvar), Some(0));
+        let one = ir.alloc_value(JType::Int, ValueOp::Const(Literal::Int(1)), Some(10));
+        let b0 = ir.alloc_block(0, 4);
+        let b1 = ir.alloc_block(4, 8);
+        let b2 = ir.alloc_block(8, 12);
+        let b3 = ir.alloc_block(12, 16);
+        ir.entry = b0;
+        ir.block_mut(b0).terminator = Terminator::CondBranch {
+            cond,
+            true_bb: b1,
+            false_bb: b2,
+        };
+        ir.block_mut(b1).terminator = Terminator::Goto(b2);
+        ir.block_mut(b2).terminator = Terminator::CondBranch {
+            cond,
+            true_bb: b1,
+            false_bb: b3,
+        };
+        ir.block_mut(b3).terminator = Terminator::Return(Some(one));
+        rebuild_cfg_edges(&mut ir.blocks);
+
+        let idom = compute_dominators(&ir.blocks, ir.entry, false);
+        let (_, reducible) = detect_natural_loops(&ir.blocks, ir.entry, &idom);
+        assert!(!reducible, "expected CFG to be detected as irreducible");
+
+        structure_cfg(&mut ir);
+        let root = ir.root_region.expect("root region should be constructed");
+        // Verify state-machine dispatcher produced a Seq([init, Loop(Infinite, Switch(...))])
+        let Region::Seq(items) = ir.region(root) else {
+            panic!("expected Seq root for state machine");
+        };
+        assert!(items.len() >= 2);
+        let Region::Loop {
+            kind: LoopKind::Infinite,
+            body,
+            ..
+        } = ir.region(items[1])
+        else {
+            panic!("expected infinite dispatcher loop");
+        };
+        assert!(matches!(ir.region(*body), Region::Switch { .. }));
+        let _ = BinOp::Add;
+    }
+}
+
