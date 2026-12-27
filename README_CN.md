@@ -22,17 +22,44 @@
 
 ## 安装与构建
 
-需要 Rust 1.80+（2021 edition），运行时不依赖任何 JDK。
+使用预编译二进制无需安装 JDK 或 Rust 工具链。
+
+### 一键安装（预编译二进制）
+
+**macOS / Linux**（支持 Apple Silicon、Intel macOS、Linux x86_64 / ARM64 静态 musl）：
+
+```bash
+curl -fsSL https://github.com/7-e1even/jprism/releases/latest/download/install.sh | sh
+```
+
+**Windows（PowerShell）**：
+
+```powershell
+irm https://github.com/7-e1even/jprism/releases/latest/download/install.ps1 | iex
+```
+
+安装脚本会自动校对 `checksums.txt` 的 SHA-256 哈希，默认安装到 `~/.local/bin`，可通过环境变量指定版本或安装目录：
+
+```bash
+curl -fsSL https://github.com/7-e1even/jprism/releases/latest/download/install.sh | \
+  JPRISM_VERSION=v0.1.0 JPRISM_INSTALL_DIR=/usr/local/bin sh
+```
+
+也可以直接前往 [GitHub Releases](https://github.com/7-e1even/jprism/releases) 手动下载对应平台的压缩包。
+
+### 从源码编译
+
+需要 Rust 1.80+（2021 edition）。
+
+```bash
+cargo install --git https://github.com/7-e1even/jprism.git jprism-cli
+```
+
+或克隆到本地构建：
 
 ```bash
 git clone https://github.com/7-e1even/jprism.git
 cd jprism
-cargo install --path crates/cli
-```
-
-或仅编译 release 二进制：
-
-```bash
 cargo build --release
 ./target/release/jprism --help
 ```

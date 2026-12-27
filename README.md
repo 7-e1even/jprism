@@ -22,17 +22,44 @@ Built around an **Arena + `u32` handle** (index-based IR) and closed `enum`/`mat
 
 ## Installation
 
-Requires Rust 1.80+ (2021 edition). No JDK is needed at runtime.
+No JDK or Rust toolchain is required for prebuilt binaries.
+
+### Quick Install (Prebuilt Binary)
+
+**macOS & Linux** (Apple Silicon, Intel macOS, Linux x86_64 / ARM64 static musl):
+
+```bash
+curl -fsSL https://github.com/7-e1even/jprism/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**:
+
+```powershell
+irm https://github.com/7-e1even/jprism/releases/latest/download/install.ps1 | iex
+```
+
+Both installers verify SHA-256 checksums automatically and install to `~/.local/bin` by default. You can customize the version or target directory:
+
+```bash
+curl -fsSL https://github.com/7-e1even/jprism/releases/latest/download/install.sh | \
+  JPRISM_VERSION=v0.1.0 JPRISM_INSTALL_DIR=/usr/local/bin sh
+```
+
+Prebuilt archives and `checksums.txt` are also available directly on the [GitHub Releases](https://github.com/7-e1even/jprism/releases) page.
+
+### Build from Source
+
+Requires Rust 1.80+ (2021 edition).
+
+```bash
+cargo install --git https://github.com/7-e1even/jprism.git jprism-cli
+```
+
+Or clone and build locally:
 
 ```bash
 git clone https://github.com/7-e1even/jprism.git
 cd jprism
-cargo install --path crates/cli
-```
-
-Or build a standalone release binary:
-
-```bash
 cargo build --release
 ./target/release/jprism --help
 ```
