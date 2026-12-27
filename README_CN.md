@@ -48,7 +48,7 @@ irm https://github.com/7-e1even/jprism/releases/latest/download/install.ps1 | ie
 
 ```bash
 curl -fsSL https://github.com/7-e1even/jprism/releases/latest/download/install.sh | \
-  JPRISM_VERSION=v0.1.1 JPRISM_INSTALL_DIR=/usr/local/bin sh
+  JPRISM_VERSION=v0.1.0 JPRISM_INSTALL_DIR=/usr/local/bin sh
 ```
 
 也可以直接前往 [GitHub Releases](https://github.com/7-e1even/jprism/releases) 手动下载对应平台的压缩包。
@@ -162,6 +162,21 @@ jprism serial tojson payload.bin [--hex | --base64]
 
 # 将 JSON 字节级精确重编码回 Java 序列化字节流
 jprism serial fromjson payload.json [-o out.bin | --base64]
+```
+
+### 自更新（CLI 与插件集成）
+
+`jprism` 支持内置版本检查与原地原子自更新（基于 `checksums.txt` 的纯 Rust SHA-256 校验、纯 Rust `.tar.gz`/`.zip` 解压以及替换前 `--version` 冒烟验证）：
+
+```bash
+# 仅检查是否存在新版本，不修改当前二进制（适合插件管理器如 reina 解析）
+jprism update --check --json
+
+# 原地自更新当前运行的二进制（别名：`jprism self-update`）
+jprism update
+
+# 指定版本/回滚，或从自定义镜像 / `file://` 目录更新指定插件路径
+jprism update --version v0.1.0 [--force] [--base-url https://mirror.example.com/jprism/{tag}] [--install-path /path/to/jprism] [--json]
 ```
 
 ## 验证与测试

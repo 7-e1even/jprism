@@ -48,7 +48,7 @@ Both installers verify SHA-256 checksums automatically and install to `~/.local/
 
 ```bash
 curl -fsSL https://github.com/7-e1even/jprism/releases/latest/download/install.sh | \
-  JPRISM_VERSION=v0.1.1 JPRISM_INSTALL_DIR=/usr/local/bin sh
+  JPRISM_VERSION=v0.1.0 JPRISM_INSTALL_DIR=/usr/local/bin sh
 ```
 
 Prebuilt archives and `checksums.txt` are also available directly on the [GitHub Releases](https://github.com/7-e1even/jprism/releases) page.
@@ -162,6 +162,21 @@ jprism serial tojson payload.bin [--hex | --base64]
 
 # Re-encode JSON back to exact Java serialized bytes
 jprism serial fromjson payload.json [-o out.bin | --base64]
+```
+
+### Self-Update (CLI & Plugin Automation)
+
+`jprism` can check for updates and atomically replace itself in place (with SHA-256 verification against `checksums.txt`, pure-Rust `.tar.gz`/`.zip` extraction, and pre-swap `--version` sanity verification):
+
+```bash
+# Check for a newer GitHub Release without modifying the binary (JSON-friendly for plugin managers)
+jprism update --check --json
+
+# Self-update the currently running binary in place (alias: `jprism self-update`)
+jprism update
+
+# Pin or roll back to a specific version, or pull from a custom mirror / `file://` directory
+jprism update --version v0.1.0 [--force] [--base-url https://mirror.example.com/jprism/{tag}] [--install-path /path/to/jprism] [--json]
 ```
 
 ## Testing & Verification

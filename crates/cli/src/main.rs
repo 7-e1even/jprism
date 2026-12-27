@@ -1,4 +1,5 @@
 mod nav;
+mod update;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -152,6 +153,34 @@ enum Commands {
         #[command(subcommand)]
         action: nav::NavCmd,
     },
+    /// Check for updates or self-update the `jprism` binary from GitHub Releases
+    #[command(visible_alias = "self-update")]
+    Update {
+        /// Only check if a newer version is available without modifying the binary
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag/version (e.g. v0.1.0 or 0.1.0) instead of latest
+        #[arg(long)]
+        version: Option<String>,
+        /// Reinstall even if already on the target version
+        #[arg(long)]
+        force: bool,
+        /// GitHub repository in `owner/name` format (env: `JPRISM_UPDATE_REPO`, default: `7-e1even/jprism`)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Custom release base URL or mirror (env: `JPRISM_RELEASE_BASE_URL`; supports `file://` and `{tag}`)
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Override release target triple (defaults to host platform)
+        #[arg(long)]
+        target: Option<String>,
+        /// Replace a specific binary path instead of the currently running executable
+        #[arg(long)]
+        install_path: Option<PathBuf>,
+        /// Output machine-readable JSON (for plugin managers like reina)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -248,6 +277,7 @@ struct BatchManifest {
 }
 
 fn main() -> ExitCode {
+    update::cleanup_stale_old_binary();
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -333,6 +363,25 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             json,
             action,
         } => nav::cmd_nav(index, json, action),
+        Commands::Update {
+            check,
+            version,
+            force,
+            repo,
+            base_url,
+            target,
+            install_path,
+            json,
+        } => update::cmd_update(update::UpdateOptions {
+            check_only: check,
+            version,
+            force,
+            repo,
+            base_url,
+            target,
+            install_path,
+            json,
+        }),
     }
 }
 
