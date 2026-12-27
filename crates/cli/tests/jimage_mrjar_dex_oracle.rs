@@ -518,3 +518,152 @@ fn collect_java_files(dir: &Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
+
+#[test]
+fn oracle_dex_non_init_invokespecial_receiver_checkcast_verifies() {
+    use jprism_dex::format::{
+        ClassAnnotations, ClassDef, CodeItem, DexFile, DexHeader, EncodedMethod, MethodId, ProtoId,
+    };
+    use jprism_dex::lower::{lower_dex_file, LowerOptions};
+    use jprism_dex::write_deterministic_jar;
+
+    let work = temp_dir("dex_invokespecial_cast");
+    let jar_path = work.join("special_invoke.jar");
+
+    let base = "Ldex/spec/Base;";
+    let sub = "Ldex/spec/Sub;";
+    let obj = "Ljava/lang/Object;";
+    let dex = DexFile {
+        header: DexHeader {
+            version: *b"035",
+            file_size: 0,
+            header_size: 112,
+            endian_tag: 0x1234_5678,
+            string_ids_size: 0,
+            string_ids_off: 0,
+            type_ids_size: 3,
+            type_ids_off: 0,
+            proto_ids_size: 3,
+            proto_ids_off: 0,
+            field_ids_size: 0,
+            field_ids_off: 0,
+            method_ids_size: 4,
+            method_ids_off: 0,
+            class_defs_size: 2,
+            class_defs_off: 0,
+            map_off: 0,
+        },
+        strings: vec![],
+        types: vec![base.into(), sub.into(), obj.into()],
+        protos: vec![
+            ProtoId { shorty: "I".into(), return_type: "I".into(), params: vec![] },
+            ProtoId { shorty: "IL".into(), return_type: "I".into(), params: vec![base.into()] },
+            ProtoId { shorty: "IL".into(), return_type: "I".into(), params: vec![obj.into()] },
+        ],
+        fields: vec![],
+        methods: vec![
+            MethodId { class_desc: base.into(), proto_idx: 0, name: "helper".into() },
+            MethodId { class_desc: obj.into(), proto_idx: 0, name: "hashCode".into() },
+            MethodId { class_desc: sub.into(), proto_idx: 1, name: "callWithSuper".into() },
+            MethodId { class_desc: sub.into(), proto_idx: 2, name: "callSuperOnObject".into() },
+        ],
+        class_defs: vec![
+            ClassDef {
+                class_idx: 0,
+                access_flags: 0x0001,
+                super_idx: Some(2),
+                interfaces: vec![],
+                source_file: None,
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![],
+                virtual_methods: vec![EncodedMethod {
+                    method_idx: 0,
+                    access_flags: 0x0001,
+                    code: Some(CodeItem {
+                        registers_size: 2,
+                        ins_size: 1,
+                        outs_size: 0,
+                        insns: vec![0x0012, 0x000f],
+                        tries: vec![],
+                        debug_info: None,
+                    }),
+                }],
+                static_values: vec![],
+                annotations: ClassAnnotations::default(),
+            },
+            ClassDef {
+                class_idx: 1,
+                access_flags: 0x0001,
+                super_idx: Some(0),
+                interfaces: vec![],
+                source_file: None,
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![],
+                virtual_methods: vec![
+                    EncodedMethod {
+                        method_idx: 2,
+                        access_flags: 0x0001,
+                        code: Some(CodeItem {
+                            registers_size: 3,
+                            ins_size: 2,
+                            outs_size: 1,
+                            insns: vec![0x106f, 0, 2, 0x000a, 0x000f],
+                            tries: vec![],
+                            debug_info: None,
+                        }),
+                    },
+                    EncodedMethod {
+                        method_idx: 3,
+                        access_flags: 0x0001,
+                        code: Some(CodeItem {
+                            registers_size: 3,
+                            ins_size: 2,
+                            outs_size: 1,
+                            insns: vec![0x106f, 1, 2, 0x000a, 0x000f],
+                            tries: vec![],
+                            debug_info: None,
+                        }),
+                    },
+                ],
+                static_values: vec![],
+                annotations: ClassAnnotations::default(),
+            },
+        ],
+        call_sites: vec![],
+        method_handles: vec![],
+    };
+
+    let (classes, diags) = lower_dex_file(&dex, &LowerOptions { strict: true }).unwrap();
+    assert!(diags.is_empty());
+    write_deterministic_jar(&classes, File::create(&jar_path).unwrap()).unwrap();
+
+    let driver = work.join("VerifySub.java");
+    fs::write(
+        &driver,
+        "public class VerifySub {\n  public static void main(String[] args) throws Exception {\n    Class<?> c = Class.forName(\"dex.spec.Sub\");\n    System.out.println(c.getName() + \":\" + c.getDeclaredMethods().length);\n  }\n}\n",
+    )
+    .unwrap();
+    assert!(Command::new("javac")
+        .arg("-d")
+        .arg(&work)
+        .arg(&driver)
+        .status()
+        .unwrap()
+        .success());
+
+    let cp = format!("{}:{}", work.display(), jar_path.display());
+    let run = Command::new("java")
+        .args(["-Xverify:all", "-cp", &cp, "VerifySub"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "java -Xverify:all failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), "dex.spec.Sub:2\n");
+
+    let _ = fs::remove_dir_all(&work);
+}

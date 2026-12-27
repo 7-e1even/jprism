@@ -145,18 +145,11 @@ pub fn convert_android_bytes(bytes: &[u8], opts: &LowerOptions) -> Result<DexCon
     }
     let mut merged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut diagnostics = Vec::new();
-    let mut dex_count = 0usize;
+    let mut parsed_dexes = Vec::with_capacity(streams.len());
 
     for (vpath, dex_bytes) in streams {
         match parse_dex(&dex_bytes) {
-            Ok(dex) => {
-                dex_count += 1;
-                let (cls_list, diags) = lower::lower_dex_file(&dex, opts)?;
-                diagnostics.extend(diags);
-                for (name, data) in cls_list {
-                    merged.entry(name).or_insert(data);
-                }
-            }
+            Ok(dex) => parsed_dexes.push(dex),
             Err(e) => {
                 if opts.strict {
                     return Err(DexError::Format(format!("{vpath}: {e}")));
@@ -169,8 +162,22 @@ pub fn convert_android_bytes(bytes: &[u8], opts: &LowerOptions) -> Result<DexCon
         }
     }
 
+    let dex_count = parsed_dexes.len();
     if dex_count == 0 {
         return Err(DexError::Format("failed to parse any DEX stream".into()));
+    }
+
+    let mut hierarchy = lower::DexHierarchy::default();
+    for dex in &parsed_dexes {
+        hierarchy.add_dex(dex);
+    }
+
+    for dex in &parsed_dexes {
+        let (cls_list, diags) = lower::lower_dex_file_with_hierarchy(dex, &hierarchy, opts)?;
+        diagnostics.extend(diags);
+        for (name, data) in cls_list {
+            merged.entry(name).or_insert(data);
+        }
     }
 
     Ok(DexConvertResult {

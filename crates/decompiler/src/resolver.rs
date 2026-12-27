@@ -11,7 +11,8 @@ use jprism_classfile::ClassFile;
 
 use crate::descriptor::{parse_method_descriptor, JType};
 use crate::signature::{
-    parse_field_signature, parse_method_signature, ClassTypeSig, JavaTypeSig, TypeArg,
+    parse_class_signature, parse_field_signature, parse_method_signature, ClassTypeSig,
+    JavaTypeSig, TypeArg,
 };
 
 #[derive(Debug, Clone)]
@@ -31,6 +32,16 @@ pub struct ClassMeta {
     pub tv_or_wildcard_fields: HashSet<String>,
     /// `(method_name, arity)` on this class whose generic `MethodSignature` has a TypeVar/Wildcard parameter.
     pub tv_or_wildcard_param_methods: HashSet<(String, usize)>,
+    /// `(method_name, arity)` on this class whose generic `MethodSignature` return type has a TypeVar/Wildcard.
+    pub tv_or_wildcard_return_methods: HashSet<(String, usize)>,
+    /// `(method_name, arity, param_idx)` whose generic `MethodSignature` parameter is a parameterized class type.
+    pub parameterized_param_positions: HashSet<(String, usize, usize)>,
+    /// `(method_name, arity)` declaring method-level generic `<T, ...>` type parameters.
+    pub generic_type_param_methods: HashSet<(String, usize)>,
+    /// `(method_name, arity, param_idx) -> upper-bound TypeVar name` for `<M extends K> ...(M)` params.
+    pub bounded_tv_param_bounds: HashMap<(String, usize, usize), String>,
+    /// Direct generic `superclass` / `interfaces` signatures keyed by `base_internal` (from `ClassSignature`).
+    pub class_super_sigs: HashMap<String, ClassTypeSig>,
 }
 
 fn is_synth_outer_this_name(s: &str) -> bool {
@@ -38,6 +49,14 @@ fn is_synth_outer_this_name(s: &str) -> bool {
         Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
         None => false,
     }
+}
+
+fn sig_is_parameterized_class(t: &JavaTypeSig) -> bool {
+    matches!(
+        t,
+        JavaTypeSig::Class(ct)
+            if !ct.base_args.is_empty() || ct.suffixes.iter().any(|s| !s.type_args.is_empty())
+    )
 }
 
 fn sig_has_tv_or_wildcard(t: &JavaTypeSig) -> bool {
@@ -91,6 +110,10 @@ impl ClassIndex {
             let mut method_overloads: HashMap<(String, usize), Vec<Vec<JType>>> = HashMap::new();
             let mut method_varargs: HashSet<(String, usize)> = HashSet::new();
             let mut tv_or_wildcard_param_methods: HashSet<(String, usize)> = HashSet::new();
+            let mut tv_or_wildcard_return_methods: HashSet<(String, usize)> = HashSet::new();
+            let mut parameterized_param_positions: HashSet<(String, usize, usize)> = HashSet::new();
+            let mut generic_type_param_methods: HashSet<(String, usize)> = HashSet::new();
+            let mut bounded_tv_param_bounds: HashMap<(String, usize, usize), String> = HashMap::new();
             for m in &cf.methods {
                 if m.access_flags.contains(jprism_classfile::flags::MethodFlags::BRIDGE) {
                     continue;
@@ -104,23 +127,79 @@ impl ClassIndex {
                         if m.access_flags.contains(jprism_classfile::flags::MethodFlags::VARARGS) {
                             method_varargs.insert(key.clone());
                         }
-                        if m.attributes.iter().any(|a| match *a {
+                        if let Some(ms) = m.attributes.iter().find_map(|a| match *a {
                             Attribute::Signature(idx) => cf
                                 .constant_pool
                                 .get_str(idx)
                                 .ok()
-                                .and_then(|s| parse_method_signature(&s))
-                                .map_or(false, |ms| {
-                                    ms.params.iter().any(sig_has_tv_or_wildcard)
-                                }),
-                            _ => false,
+                                .and_then(|s| parse_method_signature(&s)),
+                            _ => None,
                         }) {
-                            tv_or_wildcard_param_methods.insert(key.clone());
+                            if ms.params.iter().any(sig_has_tv_or_wildcard) {
+                                tv_or_wildcard_param_methods.insert(key.clone());
+                            }
+                            if sig_has_tv_or_wildcard(&ms.return_type) {
+                                tv_or_wildcard_return_methods.insert(key.clone());
+                            }
+                            if !ms.type_params.is_empty() {
+                                generic_type_param_methods.insert(key.clone());
+                            }
+                            // Synthetic leading params (e.g. inner-class `this$0` or enum `(String, int)`)
+                            // can make `md.params.len() > ms.params.len()`. Align from the right.
+                            let offset = md.params.len().saturating_sub(ms.params.len());
+                            for (si, ps) in ms.params.iter().enumerate() {
+                                let pi = offset + si;
+                                if sig_is_parameterized_class(ps) {
+                                    parameterized_param_positions.insert((
+                                        key.0.clone(),
+                                        key.1,
+                                        pi,
+                                    ));
+                                }
+                                if let JavaTypeSig::TypeVar(tv_name) = ps {
+                                    if let Some(tp) =
+                                        ms.type_params.iter().find(|tp| tp.name == *tv_name)
+                                    {
+                                        if tp.interface_bounds.is_empty() {
+                                            if let Some(JavaTypeSig::TypeVar(bound_tv)) =
+                                                &tp.class_bound
+                                            {
+                                                bounded_tv_param_bounds.insert(
+                                                    (key.0.clone(), key.1, pi),
+                                                    bound_tv.clone(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         let list = method_overloads.entry(key).or_default();
                         if !list.contains(&md.params) {
                             list.push(md.params);
                         }
+                    }
+                }
+            }
+            let mut class_super_sigs: HashMap<String, ClassTypeSig> = HashMap::new();
+            if let Some(cs) = cf.attributes.iter().find_map(|a| match *a {
+                Attribute::Signature(idx) => cf
+                    .constant_pool
+                    .get_str(idx)
+                    .ok()
+                    .and_then(|s| parse_class_signature(&s)),
+                _ => None,
+            }) {
+                if !cs.super_class.base_args.is_empty()
+                    || cs.super_class.suffixes.iter().any(|s| !s.type_args.is_empty())
+                {
+                    class_super_sigs
+                        .insert(cs.super_class.base_internal.clone(), cs.super_class);
+                }
+                for it in cs.interfaces {
+                    if !it.base_args.is_empty() || it.suffixes.iter().any(|s| !s.type_args.is_empty())
+                    {
+                        class_super_sigs.insert(it.base_internal.clone(), it);
                     }
                 }
             }
@@ -205,6 +284,11 @@ impl ClassIndex {
                     non_static_enclosing,
                     tv_or_wildcard_fields,
                     tv_or_wildcard_param_methods,
+                    tv_or_wildcard_return_methods,
+                    parameterized_param_positions,
+                    generic_type_param_methods,
+                    bounded_tv_param_bounds,
+                    class_super_sigs,
                 },
             );
         }
@@ -439,6 +523,135 @@ impl ClassIndex {
         self.classes
             .get(owner)
             .map_or(false, |m| m.tv_or_wildcard_fields.contains(name))
+    }
+
+    /// Returns true if `owner.name` (with `arity` params) declares a generic return type containing
+    /// a TypeVar or Wildcard.
+    pub fn method_return_has_tv_or_wildcard(
+        &self,
+        owner: &str,
+        name: &str,
+        arity: usize,
+    ) -> bool {
+        let mut cur = Some(owner.to_string());
+        let mut seen = HashSet::new();
+        for _ in 0..16 {
+            let Some(c) = cur else { break };
+            if !seen.insert(c.clone()) {
+                break;
+            }
+            if let Some(meta) = self.classes.get(&c) {
+                if meta
+                    .tv_or_wildcard_return_methods
+                    .contains(&(name.to_string(), arity))
+                {
+                    return true;
+                }
+                cur = meta.super_name.clone();
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Returns true if parameter `param_idx` of `owner.name` (with `arity` params) is a
+    /// parameterized class type in its generic `MethodSignature`.
+    pub fn method_param_is_parameterized(
+        &self,
+        owner: &str,
+        name: &str,
+        arity: usize,
+        param_idx: usize,
+    ) -> bool {
+        let mut cur = Some(owner.to_string());
+        let mut seen = HashSet::new();
+        for _ in 0..16 {
+            let Some(c) = cur else { break };
+            if !seen.insert(c.clone()) {
+                break;
+            }
+            if let Some(meta) = self.classes.get(&c) {
+                if meta.parameterized_param_positions.contains(&(
+                    name.to_string(),
+                    arity,
+                    param_idx,
+                )) {
+                    return true;
+                }
+                cur = meta.super_name.clone();
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Returns true if `owner.name` (with `arity` params) declares method-level type parameters.
+    pub fn method_has_type_params(&self, owner: &str, name: &str, arity: usize) -> bool {
+        let mut cur = Some(owner.to_string());
+        let mut seen = HashSet::new();
+        for _ in 0..16 {
+            let Some(c) = cur else { break };
+            if !seen.insert(c.clone()) {
+                break;
+            }
+            if let Some(meta) = self.classes.get(&c) {
+                if meta
+                    .generic_type_param_methods
+                    .contains(&(name.to_string(), arity))
+                {
+                    return true;
+                }
+                cur = meta.super_name.clone();
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
+    /// If parameter `param_idx` of `owner.name(arity)` is a method-level type variable bounded by a
+    /// bare TypeVar (e.g. `<M extends K> V lookup(M)`), returns that bound TypeVar name (`"K"`).
+    pub fn method_param_bounded_tv_upper_bound(
+        &self,
+        owner: &str,
+        name: &str,
+        arity: usize,
+        param_idx: usize,
+    ) -> Option<&str> {
+        let mut cur = Some(owner.to_string());
+        let mut seen = HashSet::new();
+        for _ in 0..16 {
+            let Some(c) = cur else { break };
+            if !seen.insert(c.clone()) {
+                break;
+            }
+            if let Some(meta) = self.classes.get(&c) {
+                if let Some(b) =
+                    meta.bounded_tv_param_bounds
+                        .get(&(name.to_string(), arity, param_idx))
+                {
+                    return Some(b.as_str());
+                }
+                cur = meta.super_name.clone();
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    /// If `class_internal`'s `ClassSignature` directly extends/implements `target_internal` with
+    /// generic type arguments, returns that `ClassTypeSig`.
+    pub fn class_super_type_sig(
+        &self,
+        class_internal: &str,
+        target_internal: &str,
+    ) -> Option<&ClassTypeSig> {
+        self.classes
+            .get(class_internal)
+            .and_then(|m| m.class_super_sigs.get(target_internal))
     }
 
     /// Returns true if `internal` is a `sealed` class or interface (non-enum).

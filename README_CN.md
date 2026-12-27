@@ -48,7 +48,7 @@ irm https://github.com/7-e1even/jprism/releases/latest/download/install.ps1 | ie
 
 ```bash
 curl -fsSL https://github.com/7-e1even/jprism/releases/latest/download/install.sh | \
-  JPRISM_VERSION=v0.1.0 JPRISM_INSTALL_DIR=/usr/local/bin sh
+  JPRISM_VERSION=v0.1.1 JPRISM_INSTALL_DIR=/usr/local/bin sh
 ```
 
 也可以直接前往 [GitHub Releases](https://github.com/7-e1even/jprism/releases) 手动下载对应平台的压缩包。

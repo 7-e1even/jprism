@@ -1595,5 +1595,278 @@ public class SugarOracle {
     }
 }
 
+#[test]
+fn oracle_longtail_cfg_finally_lambda_and_generics() {
+    let src = r#"
+package demo.longtail;
+
+import java.io.Serializable;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.function.Function;
+
+public class LongtailOracle {
+    interface StringHash { String id(); }
+    interface CustomMarker {}
+
+    static final StringHash HASH_A = new StringHash() { public String id() { return "A"; } };
+    static final StringHash HASH_B = new StringHash() { public String id() { return "B"; } };
+    static final StringHash UNKNOWN = new StringHash() { public String id() { return "U"; } };
+    static final StringHash VALID_THROWABLE;
+    static final String VALID_EXCEPTION;
+    static boolean clinitFlag = true;
+
+    static {
+        StringHash h = null;
+        try {
+            if (clinitFlag) {
+                h = HASH_A;
+            } else {
+                h = HASH_B;
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (h == null) {
+                VALID_THROWABLE = UNKNOWN;
+            } else {
+                VALID_THROWABLE = h;
+            }
+        }
+        String s = null;
+        try {
+            if (!clinitFlag) {
+                s = "X";
+            } else {
+                s = "Y";
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (s == null) {
+                VALID_EXCEPTION = "Z";
+            } else {
+                VALID_EXCEPTION = s;
+            }
+        }
+    }
+
+    static int trace = 0;
+    static void initSearch() { trace = trace * 10 + 1; }
+    static void hitOp() { trace = trace * 10 + 2; }
+    static void step() { trace = trace * 10 + 3; }
+    static void postLoop() { trace = trace * 10 + 4; }
+    static void rlenGuard() { trace = trace * 10 + 5; }
+    static void parseNum(boolean fail) {
+        trace = trace * 10 + 6;
+        if (fail) throw new NumberFormatException("bad");
+    }
+    static void asString() { trace = trace * 10 + 7; }
+    static void escape() { trace = trace * 10 + 8; }
+    static void postAll() { trace = trace * 10 + 9; }
+
+    // Multi-exit nested loop inside conditional (divergent exit skipping postLoop + rlenGuard)
+    static int nestedLoopForwardExit(boolean klenPos, int limit, int hitAt) {
+        trace = 0;
+        L: {
+            if (klenPos) {
+                initSearch();
+                int i = 0;
+                while (i < limit) {
+                    if (i == hitAt) {
+                        hitOp();
+                        break L;
+                    }
+                    step();
+                    i++;
+                }
+                postLoop();
+            }
+            rlenGuard();
+        }
+        postAll();
+        return trace;
+    }
+
+    static int typedTryForwardExit(boolean unquoted, boolean fail) {
+        trace = 0;
+        L: {
+            if (unquoted) {
+                try {
+                    parseNum(fail);
+                    break L;
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            asString();
+        }
+        postAll();
+        return trace;
+    }
+
+    static int switchNonAdjacentBreakToDefault(int ch) {
+        trace = 0;
+        switch (ch) {
+            case 92:
+                escape();
+                break;
+            case 34:
+                return 1;
+        }
+        postAll();
+        return trace;
+    }
+
+    static int switchAdjacentFallthroughToDefault(int ch) {
+        trace = 0;
+        switch (ch) {
+            case 34:
+                return 1;
+            case 92:
+                escape();
+            default:
+                return trace * 10 + 2;
+        }
+    }
+
+    // Serializable & marker intersection lambdas via altMetafactory
+    static Function<String, String> makeSerLambda(final String prefix) {
+        return (Function<String, String> & Serializable) (s -> prefix + s);
+    }
+
+    static Object makeMarkedLambda(final String prefix) {
+        return (Function<String, String> & Serializable & CustomMarker) (s -> prefix + "!" + s);
+    }
+
+    // Generic wildcard return, constructor wildcard arg, static factory & chained factory args,
+    // bounded method type variable arg, and parameterized overload-pinning cast
+    interface Fn1<A, B> { B apply(A a); }
+    @SuppressWarnings("unchecked")
+    static <S> Fn1<S, Object> narrowFn(Fn1<? super S, ? extends Object> f) {
+        return (Fn1<S, Object>) (Fn1) f;
+    }
+
+    interface Pred<T> { boolean test(T t); }
+    static class FilterDesc {
+        final Pred<Object> p;
+        FilterDesc(Pred<Object> p) { this.p = p; }
+    }
+    @SuppressWarnings("unchecked")
+    static <T> FilterDesc wrapPred(Pred<? super T> p) {
+        return new FilterDesc((Pred<Object>) (Pred) p);
+    }
+
+    static class Box<T> {
+        final T v;
+        Box(T v) { this.v = v; }
+        static <X> Box<X> of(X x) { return new Box<X>(x); }
+    }
+    static class ConsumerBox<V> {
+        V last;
+        void accept(Box<V> b) { last = b.v; }
+        ConsumerBox<V> self() { return this; }
+        @SuppressWarnings("unchecked")
+        void acceptViaCall(Object raw) { self().accept(Box.of((V) raw)); }
+    }
+    static <V> String takePair(V x, Box<V> b) { return String.valueOf(x) + ":" + String.valueOf(b.v); }
+    @SuppressWarnings("unchecked")
+    static <V> String callTakePair(V x, Object raw) { return takePair(x, Box.of((V) raw)); }
+
+    static class Node<K, V> {
+        K k; V v;
+        static <A, B> Node<A, B> empty() { return new Node<A, B>(); }
+        Node<K, V> assoc(K k, V v) { this.k = k; this.v = v; return this; }
+    }
+    static class Holder<K, V> {
+        Node<K, V> node;
+        void putNode(Node<K, V> n) { this.node = n; }
+        Holder<K, V> self() { return this; }
+        @SuppressWarnings("unchecked")
+        void putViaCall(Object k, Object v) { self().putNode(Node.<K, V>empty().assoc((K) k, (V) v)); }
+    }
+    static <K, V> String putPair(K k, Node<K, V> n) { return String.valueOf(k) + "=" + n.k + "/" + n.v; }
+    @SuppressWarnings("unchecked")
+    static <K, V> String callPutPair(K k, Object rawK, Object rawV) {
+        return putPair(k, Node.<K, V>empty().assoc((K) rawK, (V) rawV));
+    }
+
+    static class Table<K, V> {
+        V val;
+        Table(V val) { this.val = val; }
+        <M extends K> V lookup(M key) { return key == null ? null : val; }
+        Table<K, V> self() { return this; }
+        @SuppressWarnings("unchecked")
+        V lookupViaCall(Object rawKey) { return self().lookup((K) rawKey); }
+    }
+
+    interface Seq<E> extends Iterable<E> {}
+    static class Builder<E> {
+        String tag = "";
+        Builder<E> addAll(Seq<E> s) { tag = "seq"; return this; }
+        Builder<E> addAll(Iterable<E> it) { tag = "iter"; return this; }
+        String tag() { return tag; }
+    }
+    static abstract class AbstractSeq<E> implements Seq<E> {
+        public Iterator<E> iterator() { return Collections.<E>emptyIterator(); }
+        Builder<E> getBuilder() { return new Builder<E>(); }
+        String callSeq() { return getBuilder().addAll((Seq<E>) this).tag(); }
+        String callIter() { return getBuilder().addAll((Iterable<E>) this).tag(); }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("clinit=" + VALID_THROWABLE.id() + "," + VALID_EXCEPTION);
+        System.out.println("loopHit=" + nestedLoopForwardExit(true, 3, 1));
+        System.out.println("loopMiss=" + nestedLoopForwardExit(true, 3, 9));
+        System.out.println("loopSkip=" + nestedLoopForwardExit(false, 3, 1));
+        System.out.println("tryOk=" + typedTryForwardExit(true, false));
+        System.out.println("tryFail=" + typedTryForwardExit(true, true));
+        System.out.println("trySkip=" + typedTryForwardExit(false, false));
+        System.out.println("swNonAdj=" + switchNonAdjacentBreakToDefault(92) + "," + switchNonAdjacentBreakToDefault(34) + "," + switchNonAdjacentBreakToDefault(0));
+        System.out.println("swAdj=" + switchAdjacentFallthroughToDefault(92) + "," + switchAdjacentFallthroughToDefault(34) + "," + switchAdjacentFallthroughToDefault(0));
+
+        Function<String, String> sf = makeSerLambda("pre:");
+        System.out.println("serLam=" + (sf instanceof Serializable) + "," + sf.apply("ok"));
+        Object mf = makeMarkedLambda("mk");
+        System.out.println("mkLam=" + (mf instanceof Serializable) + "," + (mf instanceof CustomMarker) + "," + ((Function<String, String>) mf).apply("v"));
+
+        Fn1<String, Object> fn = narrowFn((Object o) -> "fn:" + o);
+        System.out.println("narrow=" + fn.apply("x"));
+        FilterDesc fd = wrapPred((Object o) -> o != null);
+        System.out.println("pred=" + fd.p.test("a") + "," + fd.p.test(null));
+
+        ConsumerBox<String> cb = new ConsumerBox<String>();
+        cb.acceptViaCall("hello");
+        System.out.println("box=" + cb.last + "," + callTakePair("k", "v"));
+
+        Holder<String, Integer> h = new Holder<String, Integer>();
+        h.putViaCall("a", Integer.valueOf(7));
+        System.out.println("node=" + h.node.k + ":" + h.node.v + "," + callPutPair("p", "q", Integer.valueOf(9)));
+
+        Table<String, String> t = new Table<String, String>("found");
+        System.out.println("tbl=" + t.lookupViaCall("key"));
+
+        AbstractSeq<String> seq = new AbstractSeq<String>() {};
+        System.out.println("ovl=" + seq.callSeq() + "," + seq.callIter());
+    }
+}
+"#;
+
+    for tc in available_toolchains() {
+        run_differential_oracle(
+            "longtail_g",
+            &tc,
+            &["-g"],
+            &[("demo/longtail/LongtailOracle.java", src)],
+            "demo.longtail.LongtailOracle",
+        );
+        run_differential_oracle(
+            "longtail_nog",
+            &tc,
+            &["-g:none"],
+            &[("demo/longtail/LongtailOracle.java", src)],
+            "demo.longtail.LongtailOracle",
+        );
+    }
+}
+
+
 
 

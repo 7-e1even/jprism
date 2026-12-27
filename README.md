@@ -48,7 +48,7 @@ Both installers verify SHA-256 checksums automatically and install to `~/.local/
 
 ```bash
 curl -fsSL https://github.com/7-e1even/jprism/releases/latest/download/install.sh | \
-  JPRISM_VERSION=v0.1.0 JPRISM_INSTALL_DIR=/usr/local/bin sh
+  JPRISM_VERSION=v0.1.1 JPRISM_INSTALL_DIR=/usr/local/bin sh
 ```
 
 Prebuilt archives and `checksums.txt` are also available directly on the [GitHub Releases](https://github.com/7-e1even/jprism/releases) page.

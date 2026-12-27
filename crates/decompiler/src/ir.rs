@@ -134,6 +134,8 @@ pub enum ResolvedIndy {
         impl_name: String,
         impl_descriptor: String,
         is_same_class_synthetic: bool,
+        is_serializable: bool,
+        marker_interfaces: Vec<String>,
     },
     /// Java 21+ `SwitchBootstraps.typeSwitch` / `enumSwitch` (JEP 441 pattern & null-safe switch)
     TypeSwitch {
@@ -601,6 +603,11 @@ pub struct MethodIr {
 
     /// JVM-verified `StackMapTable` local slot types at frame PCs: `pc -> slot_types`.
     pub stack_map_locals: BTreeMap<u32, Vec<JType>>,
+
+    /// If CFG structuring could not produce a sound structured region (e.g. an irreducible/bailed
+    /// constructor), records the fail-closed reason so the emitter produces a stub instead of
+    /// silently truncated code.
+    pub structure_error: Option<String>,
 }
 
 impl MethodIr {
@@ -637,6 +644,7 @@ impl MethodIr {
             exception_handlers: Vec::new(),
             debug_locals: Vec::new(),
             stack_map_locals: BTreeMap::new(),
+            structure_error: None,
         }
     }
 

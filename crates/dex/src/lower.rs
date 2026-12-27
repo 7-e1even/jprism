@@ -98,9 +98,108 @@ pub struct LowerOptions {
     pub strict: bool,
 }
 
+/// Cross-DEX class hierarchy table used during bytecode lowering (e.g. for JVMS §4.10.1.9
+/// `invokespecial` receiver assignability checks across multi-DEX APKs).
+#[derive(Debug, Default)]
+pub struct DexHierarchy {
+    classes: HashMap<String, (Option<String>, Vec<String>)>,
+}
+
+impl DexHierarchy {
+    pub fn from_dex(dex: &DexFile) -> Self {
+        let mut h = Self::default();
+        h.add_dex(dex);
+        h
+    }
+
+    pub fn add_dex(&mut self, dex: &DexFile) {
+        for cdef in &dex.class_defs {
+            let Some(class_desc) = dex.get_type(cdef.class_idx) else {
+                continue;
+            };
+            let internal = desc_to_internal(class_desc);
+            if internal.is_empty() || internal.starts_with('[') {
+                continue;
+            }
+            let super_internal = cdef
+                .super_idx
+                .and_then(|idx| dex.get_type(idx))
+                .map(|s| desc_to_internal(s).to_string());
+            let ifaces: Vec<String> = cdef
+                .interfaces
+                .iter()
+                .filter_map(|&idx| dex.get_type(idx).map(|s| desc_to_internal(s).to_string()))
+                .collect();
+            self.classes
+                .entry(internal.to_string())
+                .or_insert((super_internal, ifaces));
+        }
+    }
+
+    /// True if `sub` is provably assignable to `target` (class or interface) per the DEX hierarchy.
+    pub fn is_assignable_to(&self, sub: &str, target: &str, target_is_interface: bool) -> bool {
+        if target == "java/lang/Object" {
+            return true;
+        }
+        if sub.is_empty() || sub == "java/lang/Object" || sub.starts_with('[') {
+            return false;
+        }
+        if sub == target {
+            return true;
+        }
+        let mut seen = HashSet::new();
+        let mut cur = Some(sub);
+        for _ in 0..64 {
+            let Some(c) = cur else { break };
+            if !seen.insert(c) {
+                break;
+            }
+            if c == target {
+                return true;
+            }
+            cur = self.classes.get(c).and_then(|(s, _)| s.as_deref());
+        }
+        if !target_is_interface {
+            return false;
+        }
+        let mut visited = HashSet::new();
+        let mut stack = vec![sub];
+        while let Some(c) = stack.pop() {
+            if visited.len() >= 256 || !visited.insert(c) {
+                continue;
+            }
+            if let Some((sup, ifaces)) = self.classes.get(c) {
+                if let Some(s) = sup.as_deref() {
+                    if s == target {
+                        return true;
+                    }
+                    stack.push(s);
+                }
+                for iface in ifaces {
+                    if iface == target {
+                        return true;
+                    }
+                    stack.push(iface.as_str());
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Convert every `ClassDef` in a parsed `DexFile` into `(jvm_entry_path, class_bytes)` pairs.
 pub fn lower_dex_file(
     dex: &DexFile,
+    opts: &LowerOptions,
+) -> Result<(Vec<(String, Vec<u8>)>, Vec<DexDiagnostic>)> {
+    let hierarchy = DexHierarchy::from_dex(dex);
+    lower_dex_file_with_hierarchy(dex, &hierarchy, opts)
+}
+
+/// Convert every `ClassDef` in a parsed `DexFile` using a shared multi-DEX hierarchy table.
+pub fn lower_dex_file_with_hierarchy(
+    dex: &DexFile,
+    hierarchy: &DexHierarchy,
     opts: &LowerOptions,
 ) -> Result<(Vec<(String, Vec<u8>)>, Vec<DexDiagnostic>)> {
     let mut classes = Vec::with_capacity(dex.class_defs.len());
@@ -113,7 +212,7 @@ pub fn lower_dex_file(
         if internal.is_empty() || internal.starts_with('[') {
             continue;
         }
-        match lower_class(dex, cdef, opts, &mut diagnostics) {
+        match lower_class(dex, cdef, hierarchy, opts, &mut diagnostics) {
             Ok(bytes) => {
                 classes.push((format!("{internal}.class"), bytes));
             }
@@ -134,6 +233,7 @@ pub fn lower_dex_file(
 fn lower_class(
     dex: &DexFile,
     cdef: &ClassDef,
+    hierarchy: &DexHierarchy,
     opts: &LowerOptions,
     diagnostics: &mut Vec<DexDiagnostic>,
 ) -> Result<Vec<u8>> {
@@ -199,10 +299,13 @@ fn lower_class(
         .map(|(idx, list)| (*idx, list.as_slice()))
         .collect();
 
+    let this_is_interface = (class_flags & 0x0200) != 0;
     for em in cdef.direct_methods.iter().chain(cdef.virtual_methods.iter()) {
         emit_method(
             dex,
             this_internal,
+            this_is_interface,
+            hierarchy,
             em,
             method_ann_map.get(&em.method_idx).copied(),
             param_ann_map.get(&em.method_idx).copied(),
@@ -279,6 +382,8 @@ fn encode_constant_value(
 fn emit_method(
     dex: &DexFile,
     this_internal: &str,
+    this_is_interface: bool,
+    hierarchy: &DexHierarchy,
     em: &EncodedMethod,
     anns: Option<&[AnnotationItem]>,
     param_anns: Option<&[Vec<AnnotationItem>]>,
@@ -329,7 +434,17 @@ fn emit_method(
     if let Some(ref code) = em.code {
         let is_static = (flags & 0x0008) != 0;
         let loc = format!("{this_internal}.{}{mdesc}", m.name);
-        match lower_code_item(dex, this_internal, &m.name, proto, is_static, code, &mut cw.cp) {
+        match lower_code_item(
+            dex,
+            this_internal,
+            this_is_interface,
+            hierarchy,
+            &m.name,
+            proto,
+            is_static,
+            code,
+            &mut cw.cp,
+        ) {
             Ok(code_info) => {
                 attrs.push(cw.build_attr("Code", code_info));
             }
@@ -1254,9 +1369,12 @@ impl SlotAllocator {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_code_item(
     dex: &DexFile,
     this_internal: &str,
+    this_is_interface: bool,
+    hierarchy: &DexHierarchy,
     method_name: &str,
     proto: &ProtoId,
     is_static: bool,
@@ -1384,8 +1502,58 @@ fn lower_code_item(
         }
     };
 
+    // Track reference types of unmodified parameter registers and intra-block def/cast results
+    // so non-`<init>` `invokespecial` emits `CHECKCAST <this_internal>` whenever the JVM verifier
+    // cannot prove the receiver is assignable to the current class (JVMS §4.10.1.9).
+    let mut written_ref_regs: HashSet<u16> = HashSet::new();
+    for ins in &insns {
+        match &ins.op {
+            DalvikOp::MoveObject { dst, .. }
+            | DalvikOp::MoveResultObject { dst }
+            | DalvikOp::MoveException { dst }
+            | DalvikOp::Const32 { dst, .. }
+            | DalvikOp::ConstString { dst, .. }
+            | DalvikOp::ConstClass { dst, .. }
+            | DalvikOp::ConstMethodHandle { dst, .. }
+            | DalvikOp::ConstMethodType { dst, .. }
+            | DalvikOp::NewInstance { dst, .. }
+            | DalvikOp::NewArray { dst, .. }
+            | DalvikOp::AGet { dst, .. }
+            | DalvikOp::IGet { dst, .. }
+            | DalvikOp::SGet { dst, .. } => {
+                written_ref_regs.insert(*dst);
+            }
+            DalvikOp::CheckCast { reg, .. } => {
+                written_ref_regs.insert(*reg);
+            }
+            _ => {}
+        }
+    }
+    let mut unmodified_param_refs: HashMap<u16, String> = HashMap::new();
+    {
+        let nregs = (code.registers_size as usize).max(code.ins_size as usize);
+        let mut dal_r = nregs.saturating_sub(code.ins_size as usize) as u16;
+        if !is_static {
+            if !written_ref_regs.contains(&dal_r) {
+                unmodified_param_refs.insert(dal_r, this_internal.to_string());
+            }
+            dal_r += 1;
+        }
+        for p in &proto.params {
+            let cat = JvmCat::from_desc(p);
+            if cat == JvmCat::Ref && p.starts_with('L') && !written_ref_regs.contains(&dal_r) {
+                unmodified_param_refs.insert(dal_r, desc_to_internal(p).to_string());
+            }
+            dal_r += if cat.is_wide() { 2 } else { 1 };
+        }
+    }
+    let mut known_ref_types: HashMap<u16, String> = unmodified_param_refs.clone();
+
     for (i, ins) in insns.iter().enumerate() {
         dal_to_jvm.insert(ins.addr, bc.pc());
+        if target_addrs.contains(&ins.addr) {
+            known_ref_types = unmodified_param_refs.clone();
+        }
         if consumed[i] {
             continue;
         }
@@ -1410,6 +1578,11 @@ fn lower_code_item(
             DalvikOp::MoveObject { dst, src } => {
                 emit_load(&mut bc, &mut slots, *src, JvmCat::Ref);
                 emit_store(&mut bc, &mut slots, *dst, JvmCat::Ref);
+                if let Some(t) = known_ref_types.get(src).cloned() {
+                    known_ref_types.insert(*dst, t);
+                } else {
+                    known_ref_types.remove(dst);
+                }
             }
             DalvikOp::MoveResult { .. }
             | DalvikOp::MoveResultWide { .. }
@@ -1419,6 +1592,7 @@ fn lower_code_item(
             }
             DalvikOp::MoveException { dst } => {
                 emit_store(&mut bc, &mut slots, *dst, JvmCat::Ref);
+                known_ref_types.remove(dst);
             }
             DalvikOp::ReturnVoid => {
                 bc.u8(0xB1);
@@ -1450,6 +1624,7 @@ fn lower_code_item(
                 if (mask & JvmCat::Ref.bit()) != 0 && *value == 0 {
                     bc.u8(0x01); // aconst_null
                     emit_store(&mut bc, &mut slots, *dst, JvmCat::Ref);
+                    known_ref_types.remove(dst);
                 }
             }
             DalvikOp::Const64 { dst, value } => {
@@ -1470,6 +1645,7 @@ fn lower_code_item(
                 let ci = cp.string(s);
                 bc.ldc(ci);
                 emit_store(&mut bc, &mut slots, *dst, JvmCat::Ref);
+                known_ref_types.insert(*dst, "java/lang/String".to_string());
             }
             DalvikOp::ConstClass { dst, type_idx } => {
                 let td = dex
@@ -1477,11 +1653,13 @@ fn lower_code_item(
                     .ok_or_else(|| DexError::IndexOutOfRange(format!("type {type_idx}")))?;
                 emit_const_class(td, &mut bc, cp);
                 emit_store(&mut bc, &mut slots, *dst, JvmCat::Ref);
+                known_ref_types.insert(*dst, "java/lang/Class".to_string());
             }
             DalvikOp::ConstMethodHandle { dst, mh_idx } => {
                 let ci = resolve_method_handle_cp(dex, *mh_idx as u32, cp)?;
                 bc.ldc(ci);
                 emit_store(&mut bc, &mut slots, *dst, JvmCat::Ref);
+                known_ref_types.remove(dst);
             }
             DalvikOp::ConstMethodType { dst, proto_idx } => {
                 let p = dex
@@ -1490,6 +1668,7 @@ fn lower_code_item(
                 let ci = cp.method_type(&p.jvm_descriptor());
                 bc.ldc(ci);
                 emit_store(&mut bc, &mut slots, *dst, JvmCat::Ref);
+                known_ref_types.remove(dst);
             }
             DalvikOp::MonitorEnter { reg } => {
                 emit_load(&mut bc, &mut slots, *reg, JvmCat::Ref);
@@ -1503,11 +1682,17 @@ fn lower_code_item(
                 let td = dex
                     .get_type(*type_idx)
                     .ok_or_else(|| DexError::IndexOutOfRange(format!("type {type_idx}")))?;
-                let cls_idx = cp.class(desc_to_internal(td));
+                let target_internal = desc_to_internal(td);
+                let cls_idx = cp.class(target_internal);
                 emit_load(&mut bc, &mut slots, *reg, JvmCat::Ref);
                 bc.u8(0xC0);
                 bc.u16(cls_idx);
                 emit_store(&mut bc, &mut slots, *reg, JvmCat::Ref);
+                if td.starts_with('L') {
+                    known_ref_types.insert(*reg, target_internal.to_string());
+                } else {
+                    known_ref_types.remove(reg);
+                }
             }
             DalvikOp::InstanceOf { dst, obj, type_idx } => {
                 let td = dex
@@ -1528,10 +1713,16 @@ fn lower_code_item(
                 let td = dex
                     .get_type(*type_idx)
                     .ok_or_else(|| DexError::IndexOutOfRange(format!("type {type_idx}")))?;
-                let cls_idx = cp.class(desc_to_internal(td));
+                let target_internal = desc_to_internal(td);
+                let cls_idx = cp.class(target_internal);
                 bc.u8(0xBB);
                 bc.u16(cls_idx);
                 emit_store(&mut bc, &mut slots, *dst, JvmCat::Ref);
+                if td.starts_with('L') {
+                    known_ref_types.insert(*dst, target_internal.to_string());
+                } else {
+                    known_ref_types.remove(dst);
+                }
             }
             DalvikOp::NewArray {
                 dst,
@@ -1544,6 +1735,7 @@ fn lower_code_item(
                 emit_load(&mut bc, &mut slots, *size, JvmCat::Int);
                 emit_new_array_op(td, &mut bc, cp);
                 emit_store(&mut bc, &mut slots, *dst, JvmCat::Ref);
+                known_ref_types.remove(dst);
             }
             DalvikOp::FilledNewArray { type_idx, args } => {
                 let td = dex
@@ -1560,7 +1752,7 @@ fn lower_code_item(
                     emit_load(&mut bc, &mut slots, r, elem_cat);
                     bc.u8(store_op);
                 }
-                consume_move_result(
+                if let Some(dst) = consume_move_result(
                     &insns,
                     i,
                     next_is_fallthrough_target,
@@ -1568,7 +1760,9 @@ fn lower_code_item(
                     &mut consumed,
                     &mut bc,
                     &mut slots,
-                );
+                ) {
+                    known_ref_types.remove(&dst);
+                }
             }
             DalvikOp::FillArrayData {
                 arr,
@@ -1839,6 +2033,9 @@ fn lower_code_item(
                 };
                 bc.u8(jop);
                 emit_store(&mut bc, &mut slots, *dst, dcat);
+                if dcat == JvmCat::Ref {
+                    known_ref_types.remove(dst);
+                }
             }
             DalvikOp::APut {
                 width,
@@ -1884,7 +2081,15 @@ fn lower_code_item(
                 emit_load(&mut bc, &mut slots, *obj, JvmCat::Ref);
                 bc.u8(0xB4); // getfield
                 bc.u16(fref);
-                emit_store(&mut bc, &mut slots, *dst, JvmCat::from_desc(&f.type_desc));
+                let fcat = JvmCat::from_desc(&f.type_desc);
+                emit_store(&mut bc, &mut slots, *dst, fcat);
+                if fcat == JvmCat::Ref {
+                    if f.type_desc.starts_with('L') {
+                        known_ref_types.insert(*dst, desc_to_internal(&f.type_desc).to_string());
+                    } else {
+                        known_ref_types.remove(dst);
+                    }
+                }
             }
             DalvikOp::IPut {
                 src,
@@ -1908,7 +2113,15 @@ fn lower_code_item(
                 let fref = cp.fieldref(desc_to_internal(&f.class_desc), &f.name, &f.type_desc);
                 bc.u8(0xB2); // getstatic
                 bc.u16(fref);
-                emit_store(&mut bc, &mut slots, *dst, JvmCat::from_desc(&f.type_desc));
+                let fcat = JvmCat::from_desc(&f.type_desc);
+                emit_store(&mut bc, &mut slots, *dst, fcat);
+                if fcat == JvmCat::Ref {
+                    if f.type_desc.starts_with('L') {
+                        known_ref_types.insert(*dst, desc_to_internal(&f.type_desc).to_string());
+                    } else {
+                        known_ref_types.remove(dst);
+                    }
+                }
             }
             DalvikOp::SPut { src, field_idx, .. } => {
                 let f = dex
@@ -1943,6 +2156,20 @@ fn lower_code_item(
                         }
                     })?;
                     emit_load(&mut bc, &mut slots, r, JvmCat::Ref);
+                    // JVMS §4.10.1.9.invokespecial: non-`<init>` invokespecial (`invoke-super`
+                    // and private `invoke-direct`) requires the receiver on the operand stack to
+                    // be assignable to the current class, not merely the callee's superclass.
+                    if matches!(kind, InvokeKind::Super | InvokeKind::Direct) && m.name != "<init>"
+                    {
+                        let assignable = known_ref_types.get(&r).map_or(false, |recv| {
+                            hierarchy.is_assignable_to(recv, this_internal, this_is_interface)
+                        });
+                        if !assignable {
+                            let cls_idx = cp.class(this_internal);
+                            bc.u8(0xC0); // checkcast
+                            bc.u16(cls_idx);
+                        }
+                    }
                     cur += 1;
                     stack_words += 1;
                 }
@@ -1985,7 +2212,7 @@ fn lower_code_item(
                 }
 
                 if p.return_type != "V" {
-                    consume_move_result(
+                    if let Some(dst) = consume_move_result(
                         &insns,
                         i,
                         next_is_fallthrough_target,
@@ -1993,7 +2220,16 @@ fn lower_code_item(
                         &mut consumed,
                         &mut bc,
                         &mut slots,
-                    );
+                    ) {
+                        if JvmCat::from_desc(&p.return_type) == JvmCat::Ref {
+                            if p.return_type.starts_with('L') {
+                                known_ref_types
+                                    .insert(dst, desc_to_internal(&p.return_type).to_string());
+                            } else {
+                                known_ref_types.remove(&dst);
+                            }
+                        }
+                    }
                 }
             }
             DalvikOp::InvokePolymorphic {
@@ -2030,7 +2266,7 @@ fn lower_code_item(
                 bc.u8(0xB6); // invokevirtual
                 bc.u16(mr);
                 if p.return_type != "V" {
-                    consume_move_result(
+                    if let Some(dst) = consume_move_result(
                         &insns,
                         i,
                         next_is_fallthrough_target,
@@ -2038,7 +2274,16 @@ fn lower_code_item(
                         &mut consumed,
                         &mut bc,
                         &mut slots,
-                    );
+                    ) {
+                        if JvmCat::from_desc(&p.return_type) == JvmCat::Ref {
+                            if p.return_type.starts_with('L') {
+                                known_ref_types
+                                    .insert(dst, desc_to_internal(&p.return_type).to_string());
+                            } else {
+                                known_ref_types.remove(&dst);
+                            }
+                        }
+                    }
                 }
             }
             DalvikOp::InvokeCustom {
@@ -2093,7 +2338,7 @@ fn lower_code_item(
                 bc.u8(0);
 
                 if p.return_type != "V" {
-                    consume_move_result(
+                    if let Some(dst) = consume_move_result(
                         &insns,
                         i,
                         next_is_fallthrough_target,
@@ -2101,7 +2346,16 @@ fn lower_code_item(
                         &mut consumed,
                         &mut bc,
                         &mut slots,
-                    );
+                    ) {
+                        if JvmCat::from_desc(&p.return_type) == JvmCat::Ref {
+                            if p.return_type.starts_with('L') {
+                                known_ref_types
+                                    .insert(dst, desc_to_internal(&p.return_type).to_string());
+                            } else {
+                                known_ref_types.remove(&dst);
+                            }
+                        }
+                    }
                 }
             }
             DalvikOp::Unary { op, dst, src } => {
@@ -2480,7 +2734,7 @@ fn consume_move_result(
     consumed: &mut [bool],
     bc: &mut BytecodeBuf,
     slots: &mut SlotAllocator,
-) {
+) -> Option<u16> {
     let ret_cat = ret_desc.map(JvmCat::from_desc).unwrap_or(JvmCat::Ref);
     if !next_is_target {
         if let Some(next) = insns.get(cur_idx + 1) {
@@ -2497,7 +2751,7 @@ fn consume_move_result(
                         JvmCat::Double => bc.dstore(s),
                         JvmCat::Ref => bc.astore(s),
                     }
-                    return;
+                    return Some(dst);
                 }
                 _ => {}
             }
@@ -2505,6 +2759,7 @@ fn consume_move_result(
     }
     // Unused return value: discard cleanly
     bc.u8(if ret_cat.is_wide() { 0x58 } else { 0x57 }); // pop2 / pop
+    None
 }
 
 fn emit_const_class(td: &str, bc: &mut BytecodeBuf, cp: &mut ConstPoolBuilder) {
@@ -3061,4 +3316,242 @@ fn encode_jvm_element_value(
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{
+        ClassAnnotations, ClassDef, CodeItem, DexFile, DexHeader, EncodedMethod, MethodId, ProtoId,
+    };
+
+    fn parse_method_checkcast_before_invokespecial(raw: &[u8], method_name: &str) -> (bool, String) {
+        // Minimal JVM classfile reader for test verification of emitted CHECKCAST before INVOKESPECIAL.
+        let cf = jprism_classfile::ClassFile::parse(raw).expect("ClassFile::parse");
+        let cp = &cf.constant_pool;
+        for m in &cf.methods {
+            if cp.get_str(m.name_index).ok().as_deref() != Some(method_name) {
+                continue;
+            }
+            for attr in &m.attributes {
+                if let jprism_classfile::attribute::Attribute::Code(code) = attr {
+                    let mut iter = jprism_classfile::bytecode::InstructionIter::new(code.code);
+                    let mut prev_cast: Option<String> = None;
+                    while let Ok(Some(insn)) = iter.next_instruction() {
+                        match insn.opcode {
+                            0xC0 => {
+                                if let jprism_classfile::bytecode::Operand::U16(idx) = insn.operand {
+                                    prev_cast = cp.get_class_name(idx).ok().map(|s| s.into_owned());
+                                }
+                            }
+                            0xB7 => {
+                                return match prev_cast {
+                                    Some(t) => (true, t),
+                                    None => (false, String::new()),
+                                };
+                            }
+                            _ => {
+                                prev_cast = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        panic!("method {method_name} did not emit INVOKESPECIAL");
+    }
+
+    #[test]
+    fn special_invoke_receiver_checkcast_for_super_and_interface() {
+        let base = "Ldex/spec/Base;";
+        let sub = "Ldex/spec/Sub;";
+        let grand = "Ldex/spec/GrandChild;";
+        let super_iface = "Ldex/spec/SuperIface;";
+        let iface = "Ldex/spec/Iface;";
+        let impl_cls = "Ldex/spec/Impl;";
+        let obj = "Ljava/lang/Object;";
+
+        let types = vec![
+            base.to_string(),        // 0
+            sub.to_string(),         // 1
+            grand.to_string(),       // 2
+            super_iface.to_string(), // 3
+            iface.to_string(),       // 4
+            impl_cls.to_string(),    // 5
+            obj.to_string(),         // 6
+        ];
+        let protos = vec![
+            ProtoId { shorty: "I".into(), return_type: "I".into(), params: vec![] },                    // 0: ()I
+            ProtoId { shorty: "IL".into(), return_type: "I".into(), params: vec![base.into()] },        // 1: (Base)I
+            ProtoId { shorty: "IL".into(), return_type: "I".into(), params: vec![grand.into()] },       // 2: (GrandChild)I
+            ProtoId { shorty: "IL".into(), return_type: "I".into(), params: vec![obj.into()] },         // 3: (Object)I
+            ProtoId { shorty: "IL".into(), return_type: "I".into(), params: vec![impl_cls.into()] },    // 4: (Impl)I
+            ProtoId { shorty: "IL".into(), return_type: "I".into(), params: vec![super_iface.into()] }, // 5: (SuperIface)I
+        ];
+        let methods = vec![
+            MethodId { class_desc: base.into(), proto_idx: 0, name: "helper".into() },                // 0
+            MethodId { class_desc: obj.into(), proto_idx: 0, name: "hashCode".into() },               // 1
+            MethodId { class_desc: sub.into(), proto_idx: 1, name: "callWithSuper".into() },          // 2
+            MethodId { class_desc: sub.into(), proto_idx: 0, name: "callWithThis".into() },           // 3
+            MethodId { class_desc: sub.into(), proto_idx: 2, name: "callWithGrandChild".into() },     // 4
+            MethodId { class_desc: sub.into(), proto_idx: 3, name: "callSuperOnObject".into() },      // 5
+            MethodId { class_desc: super_iface.into(), proto_idx: 0, name: "ping".into() },           // 6
+            MethodId { class_desc: iface.into(), proto_idx: 4, name: "callSuperOnImpl".into() },      // 7
+            MethodId { class_desc: iface.into(), proto_idx: 5, name: "callSuperOnSuperIface".into() },// 8
+        ];
+        let const_zero_ret = CodeItem {
+            registers_size: 2,
+            ins_size: 1,
+            outs_size: 0,
+            insns: vec![0x0012, 0x000f],
+            tries: vec![],
+            debug_info: None,
+        };
+        let make_invoke_super = |regs: u16, ins: u16, mid: u16, recv_reg: u16| CodeItem {
+            registers_size: regs,
+            ins_size: ins,
+            outs_size: 1,
+            insns: vec![0x106f, mid, recv_reg, 0x000a, 0x000f],
+            tries: vec![],
+            debug_info: None,
+        };
+        let empty_ann = ClassAnnotations::default();
+        let class_defs = vec![
+            ClassDef {
+                class_idx: 0,
+                access_flags: 0x0001,
+                super_idx: Some(6),
+                interfaces: vec![],
+                source_file: None,
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![],
+                virtual_methods: vec![EncodedMethod {
+                    method_idx: 0,
+                    access_flags: 0x0001,
+                    code: Some(const_zero_ret.clone()),
+                }],
+                static_values: vec![],
+                annotations: empty_ann.clone(),
+            },
+            ClassDef {
+                class_idx: 1,
+                access_flags: 0x0001,
+                super_idx: Some(0),
+                interfaces: vec![],
+                source_file: None,
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![],
+                virtual_methods: vec![
+                    EncodedMethod { method_idx: 2, access_flags: 0x0001, code: Some(make_invoke_super(3, 2, 0, 2)) },
+                    EncodedMethod { method_idx: 3, access_flags: 0x0001, code: Some(make_invoke_super(2, 1, 0, 1)) },
+                    EncodedMethod { method_idx: 4, access_flags: 0x0001, code: Some(make_invoke_super(3, 2, 0, 2)) },
+                    EncodedMethod { method_idx: 5, access_flags: 0x0001, code: Some(make_invoke_super(3, 2, 1, 2)) },
+                ],
+                static_values: vec![],
+                annotations: empty_ann.clone(),
+            },
+            ClassDef {
+                class_idx: 2,
+                access_flags: 0x0001,
+                super_idx: Some(1),
+                interfaces: vec![],
+                source_file: None,
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![],
+                virtual_methods: vec![],
+                static_values: vec![],
+                annotations: empty_ann.clone(),
+            },
+            ClassDef {
+                class_idx: 3,
+                access_flags: 0x0601, // public abstract interface
+                super_idx: Some(6),
+                interfaces: vec![],
+                source_file: None,
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![],
+                virtual_methods: vec![EncodedMethod {
+                    method_idx: 6,
+                    access_flags: 0x0001,
+                    code: Some(const_zero_ret),
+                }],
+                static_values: vec![],
+                annotations: empty_ann.clone(),
+            },
+            ClassDef {
+                class_idx: 4,
+                access_flags: 0x0601,
+                super_idx: Some(6),
+                interfaces: vec![3],
+                source_file: None,
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![
+                    EncodedMethod { method_idx: 7, access_flags: 0x0009, code: Some(make_invoke_super(2, 1, 6, 1)) },
+                    EncodedMethod { method_idx: 8, access_flags: 0x0009, code: Some(make_invoke_super(2, 1, 6, 1)) },
+                ],
+                virtual_methods: vec![],
+                static_values: vec![],
+                annotations: empty_ann.clone(),
+            },
+            ClassDef {
+                class_idx: 5,
+                access_flags: 0x0001,
+                super_idx: Some(6),
+                interfaces: vec![4],
+                source_file: None,
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![],
+                virtual_methods: vec![],
+                static_values: vec![],
+                annotations: empty_ann,
+            },
+        ];
+        let dex = DexFile {
+            header: DexHeader {
+                version: *b"035",
+                file_size: 0,
+                header_size: 112,
+                endian_tag: 0x1234_5678,
+                string_ids_size: 0,
+                string_ids_off: 0,
+                type_ids_size: types.len() as u32,
+                type_ids_off: 0,
+                proto_ids_size: protos.len() as u32,
+                proto_ids_off: 0,
+                field_ids_size: 0,
+                field_ids_off: 0,
+                method_ids_size: methods.len() as u32,
+                method_ids_off: 0,
+                class_defs_size: class_defs.len() as u32,
+                class_defs_off: 0,
+                map_off: 0,
+            },
+            strings: vec![],
+            types,
+            protos,
+            fields: vec![],
+            methods,
+            class_defs,
+            call_sites: vec![],
+            method_handles: vec![],
+        };
+        let (classes, diags) = lower_dex_file(&dex, &LowerOptions { strict: true }).expect("lower_dex_file");
+        assert!(diags.is_empty());
+
+        let sub_bytes = &classes.iter().find(|(n, _)| n == "dex/spec/Sub.class").unwrap().1;
+        assert_eq!(parse_method_checkcast_before_invokespecial(sub_bytes, "callWithSuper"), (true, "dex/spec/Sub".to_string()));
+        assert_eq!(parse_method_checkcast_before_invokespecial(sub_bytes, "callWithThis"), (false, String::new()));
+        assert_eq!(parse_method_checkcast_before_invokespecial(sub_bytes, "callWithGrandChild"), (false, String::new()));
+        assert_eq!(parse_method_checkcast_before_invokespecial(sub_bytes, "callSuperOnObject"), (true, "dex/spec/Sub".to_string()));
+
+        let iface_bytes = &classes.iter().find(|(n, _)| n == "dex/spec/Iface.class").unwrap().1;
+        assert_eq!(parse_method_checkcast_before_invokespecial(iface_bytes, "callSuperOnImpl"), (false, String::new()));
+        assert_eq!(parse_method_checkcast_before_invokespecial(iface_bytes, "callSuperOnSuperIface"), (true, "dex/spec/Iface".to_string()));
+    }
 }

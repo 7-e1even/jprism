@@ -1436,7 +1436,25 @@ impl<'a, 'b> EmitContext<'a, 'b> {
                     infer_types_with_index(&mut ir, self.index);
                     run_sugar_and_dessa_with_index(&mut ir, self.index);
                     structure_cfg(&mut ir);
-                    Some(ir)
+                    if let Some(msg) = ir.structure_error.take() {
+                        let cls = cf.this_class_name().map(|s| s.into_owned()).unwrap_or_default();
+                        if self.opts.fail_fast {
+                            return Err(crate::error::DecompileError::Unsupported {
+                                method: format!("{cls}.{raw_mname}{mdesc}"),
+                                detail: msg,
+                            });
+                        }
+                        stub_methods.push(format!("{cls}.{raw_mname}{mdesc}"));
+                        diagnostics.push(DecompileDiagnostic {
+                            class_name: cls,
+                            method_name: format!("{raw_mname}{mdesc}"),
+                            message: msg.clone(),
+                        });
+                        failed_reason = Some(msg);
+                        None
+                    } else {
+                        Some(ir)
+                    }
                 }
                 Err(e) => {
                     if self.opts.fail_fast {
@@ -4011,6 +4029,7 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
                         }
                     } else if let Some(ref raw_ret) = self.generic_return_raw_erased {
                         let needs_raw_ret_cast = self.is_this_value(*v)
+                            || self.receiver_has_tv_or_wildcard(*v)
                             || matches!(
                                 &ir.val(*v).op,
                                 ValueOp::Invoke {
@@ -4546,6 +4565,13 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
     }
 
     fn receiver_has_tv_or_wildcard(&self, obj: ValueId) -> bool {
+        self.receiver_has_tv_or_wildcard_inner(obj, 0)
+    }
+
+    fn receiver_has_tv_or_wildcard_inner(&self, obj: ValueId, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
         if let Some(bv) = self.ir.val(obj).bound_var {
             if self.tv_or_wildcard_vars.contains(&bv) {
                 return true;
@@ -4563,8 +4589,47 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
                 }
                 self.ctx.index.field_has_tv_or_wildcard(owner, name)
             }
+            ValueOp::Invoke {
+                owner,
+                name,
+                args,
+                receiver,
+                ..
+            } => {
+                self.ctx
+                    .index
+                    .method_return_has_tv_or_wildcard(owner, name, args.len())
+                    || receiver.map_or(false, |r| self.receiver_has_tv_or_wildcard_inner(r, depth + 1))
+            }
             _ => false,
         }
+    }
+
+    /// True if `v` is a generic static factory call (e.g. `Box.of(rawObj)`) or an instance call
+    /// chain rooted at one (e.g. `Node.empty().assoc(rawK, rawV)`), whose inferred type arguments
+    /// can default to `Object` and conflict with an enclosing parameterized formal under JLS §18.5.2.
+    fn is_generic_static_factory_or_chain(&self, v: ValueId) -> bool {
+        let mut cur = v;
+        for _ in 0..8 {
+            match &self.ir.val(cur).op {
+                ValueOp::Invoke {
+                    kind: InvokeKind::Static,
+                    owner,
+                    name,
+                    args,
+                    ..
+                } => {
+                    return self.ctx.index.method_has_type_params(owner, name, args.len());
+                }
+                ValueOp::Invoke {
+                    receiver: Some(r), ..
+                } => {
+                    cur = *r;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn emit_receiver(&self, obj: ValueId, owner: &str) -> String {
@@ -4862,6 +4927,26 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
                     return wrap_prec(inlined, 12, parent_prec);
                 }
                 // 2. Strip synthetic enclosing-instance first arg (`this$0`) on non-static inner classes!
+                let emit_ctor_arg = |pi: usize, a: ValueId, ty: &JType| -> String {
+                    let base = self.emit_coerced_arg(a, ty, true);
+                    if ty.is_reference()
+                        && *ty != JType::java_lang_object()
+                        && *ty != JType::Null
+                        && !matches!(self.ir.val(a).op, ValueOp::Const(Literal::Null))
+                        && (self.receiver_has_tv_or_wildcard(a)
+                            || self.is_generic_static_factory_or_chain(a))
+                        && self.ctx.index.method_param_is_parameterized(
+                            class_name,
+                            "<init>",
+                            args.len(),
+                            pi,
+                        )
+                    {
+                        format!("(({}) ({base}))", self.ctx.format_type(ty))
+                    } else {
+                        base
+                    }
+                };
                 if let Some(enclosing) = self.ctx.index.non_static_enclosing(class_name) {
                     if !args.is_empty()
                         && arg_types.first() == Some(&JType::Object(enclosing.to_string()))
@@ -4869,7 +4954,8 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
                         let rest_args: Vec<String> = args[1..]
                             .iter()
                             .zip(arg_types[1..].iter())
-                            .map(|(&a, ty)| self.emit_coerced_arg(a, ty, true))
+                            .enumerate()
+                            .map(|(idx, (&a, ty))| emit_ctor_arg(idx + 1, a, ty))
                             .collect();
                         if self.is_this_value(args[0]) && self.ir.class_name == enclosing {
                             return wrap_prec(
@@ -4895,7 +4981,8 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
                 let arg_list: Vec<String> = args
                     .iter()
                     .zip(arg_types.iter())
-                    .map(|(&a, ty)| self.emit_coerced_arg(a, ty, true))
+                    .enumerate()
+                    .map(|(pi, (&a, ty))| emit_ctor_arg(pi, a, ty))
                     .collect();
                 wrap_prec(
                     format!(
@@ -4978,7 +5065,69 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
                             && !(*ty == JType::array_of(JType::java_lang_object(), 1)
                                 && matches!(a_ty, JType::Array { elem, dims: 1 } if elem.is_reference()));
                         if needs_overload_cast {
+                            // Prefer an exact parameterized widening cast when casting `this` to a
+                            // known generic supertype (e.g. `(Seq<E>) this`) so JLS §15.12.2.6 does
+                            // not erase the invocation's generic return type to raw.
+                            let param_cast_ty = if self.is_this_value(a) {
+                                if let JType::Object(param_internal) = ty {
+                                    self.ctx
+                                        .index
+                                        .class_super_type_sig(&self.ir.class_name, param_internal)
+                                        .filter(|ct| {
+                                            let decl: HashSet<&str> = self
+                                                .in_scope_type_vars
+                                                .iter()
+                                                .map(|s| s.as_str())
+                                                .collect();
+                                            class_type_sig_uses_only(ct, &decl)
+                                        })
+                                        .map(|ct| {
+                                            format_class_type_sig(ct, &|s| {
+                                                self.ctx.format_class_ref(s)
+                                            })
+                                        })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let cast_ty = param_cast_ty.unwrap_or_else(|| self.ctx.format_type(ty));
+                            format!("(({cast_ty}) ({base}))")
+                        } else if !matches!(self.ir.val(a).op, ValueOp::Const(Literal::Null))
+                            && ty.is_reference()
+                            && *ty != JType::java_lang_object()
+                            && *ty != JType::Null
+                            && (self.receiver_has_tv_or_wildcard(a)
+                                || self.is_generic_static_factory_or_chain(a))
+                            && self.ctx.index.method_param_is_parameterized(
+                                owner,
+                                name,
+                                args.len(),
+                                pi,
+                            )
+                        {
+                            // Bridge wildcard-captured args or erased static generic factory calls
+                            // (`Box.of(raw)`, `Node.empty().assoc(...)`) through their raw erasure
+                            // when passed to a parameterized formal (JLS §18.5.2).
                             format!("(({}) ({base}))", self.ctx.format_type(ty))
+                        } else if !matches!(self.ir.val(a).op, ValueOp::Const(Literal::Null))
+                            && *ty == JType::java_lang_object()
+                            && *a_ty == JType::java_lang_object()
+                            && self
+                                .ctx
+                                .index
+                                .method_param_bounded_tv_upper_bound(owner, name, args.len(), pi)
+                                .map_or(false, |b| self.in_scope_type_vars.contains(b))
+                        {
+                            // Narrow erased `Object` argument to in-scope upper-bound TypeVar `K`
+                            // for `<M extends K> ...(M)` calls (zero runtime checkcast cost).
+                            let bound = self
+                                .ctx
+                                .index
+                                .method_param_bounded_tv_upper_bound(owner, name, args.len(), pi)
+                                .unwrap();
+                            format!("(({bound}) ({base}))")
                         } else {
                             base
                         }
@@ -5073,6 +5222,8 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
                     impl_name,
                     impl_descriptor,
                     is_same_class_synthetic,
+                    is_serializable,
+                    marker_interfaces,
                     ..
                 }) = resolved
                 {
@@ -5086,6 +5237,8 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
                         impl_name,
                         impl_descriptor,
                         *is_same_class_synthetic,
+                        *is_serializable,
+                        marker_interfaces,
                     );
                     return wrap_prec(lam, 12, parent_prec);
                 }
@@ -5291,11 +5444,13 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
         impl_name: &str,
         impl_descriptor: &str,
         is_same_class_synthetic: bool,
+        is_serializable: bool,
+        marker_interfaces: &[String],
     ) -> String {
         // Preserve concrete generic return type on `Supplier<R>` so calls like
         // `Optional.orElseThrow((Supplier<ProtocolException>) () -> new ProtocolException(...))`
         // preserve checked exception inference in `javac`!
-        let iface_ty = if matches!(ret_type, JType::Object(c) if c == "java/util/function/Supplier")
+        let base_iface_ty = if matches!(ret_type, JType::Object(c) if c == "java/util/function/Supplier")
             && sam_return.is_reference()
             && *sam_return != JType::java_lang_object()
             && *sam_return != JType::java_lang_throwable()
@@ -5310,6 +5465,25 @@ impl<'a, 'b, 'c> MethodEmitter<'a, 'b, 'c> {
         } else {
             self.ctx.format_type(ret_type)
         };
+        // Preserve `LambdaMetafactory.altMetafactory` intersection types (`FLAG_SERIALIZABLE` and
+        // `FLAG_MARKERS`), e.g. `(Function & Serializable) (...) -> ...`, so serializable lambdas
+        // remain `instanceof Serializable` at runtime instead of failing with `ClassCastException`!
+        let mut intersection_parts = vec![base_iface_ty];
+        let mut seen_markers: Vec<&str> = Vec::new();
+        if let JType::Object(ref c) = ret_type {
+            seen_markers.push(c.as_str());
+        }
+        if is_serializable && !seen_markers.contains(&"java/io/Serializable") {
+            seen_markers.push("java/io/Serializable");
+            intersection_parts.push(self.ctx.format_class_ref("java/io/Serializable"));
+        }
+        for marker in marker_interfaces {
+            if !seen_markers.contains(&marker.as_str()) {
+                seen_markers.push(marker.as_str());
+                intersection_parts.push(self.ctx.format_class_ref(marker));
+            }
+        }
+        let iface_ty = intersection_parts.join(" & ");
 
         // Collect all variable names bound in enclosing method(s) so lambda params & locals NEVER shadow them!
         let mut forbidden: HashSet<String> = self.enclosing_names.clone();

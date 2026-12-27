@@ -29,6 +29,8 @@ struct BreakTarget {
     target: BlockId,
     label: u32,
     used_labeled: bool,
+    /// True for `LabeledBlock` targets (Java JLS §14.15 forbids bare `break;` on labeled blocks).
+    requires_label: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -51,7 +53,7 @@ pub fn structure_cfg(ir: &mut MethodIr) {
     let (loops, reducible) = detect_natural_loops(&ir.blocks, ir.entry, &idom);
     let try_groups = build_try_groups(ir);
 
-    let root = if !reducible && try_groups.is_empty() {
+    let root = if !reducible && !ir.is_constructor {
         build_state_machine_region(ir)
     } else {
         let max_steps = (ir.blocks.len().max(16)) * 64;
@@ -75,19 +77,24 @@ pub fn structure_cfg(ir: &mut MethodIr) {
         let bailed = ctx.bailed_out;
         let used_labels = ctx.used_labels;
 
-        if bailed && try_groups.is_empty() {
-            build_state_machine_region(ir)
+        if bailed {
+            if !ir.is_constructor {
+                build_state_machine_region(ir)
+            } else {
+                ir.structure_error =
+                    Some("unstructured constructor CFG exceeded structuring limits".to_string());
+                strip_unused_labels(ir, r, &used_labels);
+                r
+            }
         } else {
             strip_unused_labels(ir, r, &used_labels);
             r
         }
     };
 
-    // Region-level sugar: recover `synchronized`, strip redundant trailing `continue`,
-    // recover `do-while`, `for`, `for-each` loops, `String switch`, and prune dead code.
     // Region-level sugar: flatten adjacent blocks, recover `synchronized`, strip trailing `continue`,
-    // recover `do-while`, `for`, `for-each`, `String switch`, `try-with-resources`, constructor guards,
-    // and prune dead code after abrupt exits.
+    // recover `do-while`, `for`, `for-each`, `String switch`, `try-with-resources`, `finally`,
+    // deduplicate any unrecovered shadowed catch clauses, constructor guards, and prune dead code.
     let root = recover_synchronized_regions(ir, root);
     let root = strip_trailing_loop_continues(ir, root);
     let root = flatten_adjacent_blocks(ir, root);
@@ -98,6 +105,7 @@ pub fn structure_cfg(ir: &mut MethodIr) {
     let root = flatten_adjacent_blocks(ir, root);
     let root = recover_try_with_resources(ir, root);
     let root = recover_simple_finally(ir, root);
+    let root = dedup_shadowed_catch_clauses(ir, root);
     let root = unwrap_ctor_super_guard(ir, root);
     let root = prune_unreachable_and_empty(ir, root);
     ir.root_region = Some(root);
@@ -253,22 +261,40 @@ fn build_try_groups(ir: &MethodIr) -> Vec<TryGroup> {
 
     let _ = all_handler_entries;
 
-    // Deduplicate shadowed catch clauses within each TryGroup:
-    // JVM `javac` (e.g. JDK 8 try-with-resources) can emit `catch Throwable` followed by `catch any (0)`
-    // on the exact same pc range; in Java syntax a second `catch (Throwable)` is unreachable and illegal!
+    // Deduplicate shadowed catch clauses within each TryGroup, while preserving a trailing
+    // catch-all (`None`) targeting a DISTINCT handler block after `catch (Throwable)` so
+    // `recover_simple_finally` can recover `try { ... } catch (Throwable) {} finally { ... }`
+    // (where javac omits the empty catch handler from the catch-all's protected range).
+    // Any unrecovered shadowed clauses are pruned afterward by `dedup_shadowed_catch_clauses`.
     for g in &mut merged {
         let mut seen_types: HashSet<String> = HashSet::new();
-        let mut seen_throwable = false;
-        g.handlers.retain(|(ct, _)| {
-            if seen_throwable {
+        let mut seen_throwable_hb: Option<BlockId> = None;
+        let mut seen_catch_all = false;
+        g.handlers.retain(|(ct, hb)| {
+            if seen_catch_all {
                 return false;
             }
             match ct.as_deref() {
-                None | Some("java/lang/Throwable") => {
-                    seen_throwable = true;
+                None => {
+                    if seen_throwable_hb == Some(*hb) {
+                        return false;
+                    }
+                    seen_catch_all = true;
                     true
                 }
-                Some(t) => seen_types.insert(t.to_string()),
+                Some("java/lang/Throwable") => {
+                    if seen_throwable_hb.is_some() {
+                        return false;
+                    }
+                    seen_throwable_hb = Some(*hb);
+                    true
+                }
+                Some(t) => {
+                    if seen_throwable_hb.is_some() {
+                        return false;
+                    }
+                    seen_types.insert(t.to_string())
+                }
             }
         });
     }
@@ -371,7 +397,7 @@ impl<'a> Structurer<'a> {
     fn match_break(&mut self, target: BlockId) -> Option<RegionId> {
         let pos = self.break_stack.iter().rposition(|b| b.target == target)?;
         let is_innermost = pos + 1 == self.break_stack.len();
-        let label = if is_innermost {
+        let label = if is_innermost && !self.break_stack[pos].requires_label {
             None
         } else {
             let l = self.break_stack[pos].label;
@@ -845,22 +871,59 @@ impl<'a> Structurer<'a> {
     }
 
     fn find_handler_exception_var(&mut self, hb: BlockId, catch_type: Option<&str>) -> VarId {
-        let start_pc = self.ir.block(hb).start_pc;
-        // Find CaughtException value created at `hb`'s start_pc
-        for v in &self.ir.values {
-            if matches!(v.op, ValueOp::CaughtException { .. }) && v.pc == Some(start_pc) {
-                if let Some(var) = v.bound_var {
-                    return var;
+        find_or_alloc_handler_exception_var(self.ir, hb, catch_type)
+    }
+
+    /// Analyze whether normal CFG paths from `start` reach `target`, and whether any normal path
+    /// can exit to `outer_stop` (or leave `scope_blocks` without terminating) while avoiding `target`.
+    fn analyze_exit_reachability(
+        &self,
+        start: BlockId,
+        target: BlockId,
+        outer_stop: &HashSet<BlockId>,
+        scope_blocks: Option<&BTreeSet<BlockId>>,
+    ) -> (bool, bool) {
+        if start == target {
+            return (true, false);
+        }
+        let mut reaches_target = false;
+        let mut can_exit_without_target = false;
+        let mut seen = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(u) = stack.pop() {
+            if !seen.insert(u) {
+                continue;
+            }
+            if u == target {
+                reaches_target = true;
+                continue;
+            }
+            if self.continue_stack.iter().any(|c| c.header == u)
+                || self.break_stack.iter().any(|bk| bk.target == u)
+            {
+                continue;
+            }
+            if outer_stop.contains(&u) {
+                can_exit_without_target = true;
+                continue;
+            }
+            if let Some(allowed) = scope_blocks {
+                if !allowed.contains(&u) {
+                    if !self.block_always_returns_or_throws(u, outer_stop) {
+                        can_exit_without_target = true;
+                    }
+                    continue;
+                }
+            }
+            for &s in &self.ir.block(u).succs {
+                if s == target {
+                    reaches_target = true;
+                } else {
+                    stack.push(s);
                 }
             }
         }
-        // Fallback: check any CaughtException value referenced in hb's statements/terminator
-        let ty = catch_type
-            .map(|c| JType::Object(c.to_string()))
-            .unwrap_or_else(JType::java_lang_throwable);
-        let idx = self.ir.vars.len();
-        self.ir
-            .alloc_var(format!("ex_{idx}"), ty, VarKind::CatchException, None, false)
+        (reaches_target, can_exit_without_target)
     }
 
     fn structure_loop(
@@ -1010,6 +1073,7 @@ impl<'a> Structurer<'a> {
                 target: se,
                 label: l,
                 used_labeled: false,
+                requires_label: true,
             });
         }
 
@@ -1026,6 +1090,7 @@ impl<'a> Structurer<'a> {
             target: break_target.unwrap_or(BlockId(u32::MAX)),
             label: loop_label,
             used_labeled: false,
+            requires_label: false,
         });
 
         // Stop set inside the loop does NOT include `break_target` or `header` — those are handled
@@ -1063,29 +1128,89 @@ impl<'a> Structurer<'a> {
                 active_sec_exits.push((se, l));
             }
         }
+        active_sec_exits.reverse();
 
         if active_sec_exits.is_empty() {
             (result_region, loop_exit)
         } else {
-            // If a secondary exit was jumped to from inside the loop, wrap:
-            // L_sec: { loop; <primary exit path>; } <secondary exit path>
+            // Wrap each secondary exit in a `LabeledBlock`.
+            // Soundness invariant: if the normal exit path `prim` does NOT flow exclusively into
+            // `se` (e.g. `prim` reaches `outer_stop` directly while skipping `se`), we MUST prevent
+            // `prim` from falling through out of `L_se` into `se` by emitting `break L_done;` to
+            // an enclosing `L_done` block that skips `se` cleanly!
             let mut cur_next = loop_exit;
+            let mut done_label: Option<u32> = None;
+            let mut used_done_label = false;
+
             for (se, l) in active_sec_exits {
                 let mut inside = vec![result_region];
                 if let Some(prim) = cur_next {
                     if !outer_stop.contains(&prim) {
-                        let mut prim_stop = outer_stop.clone();
-                        prim_stop.insert(se);
-                        let prim_r = self.structure_from(prim, &prim_stop, scope_blocks);
-                        inside.push(prim_r);
+                        let (reaches_se, exits_without_se) = self
+                            .analyze_exit_reachability(prim, se, outer_stop, scope_blocks);
+                        if reaches_se && !exits_without_se {
+                            // Pure cascade: `prim` flows exclusively into `se`, so falling out of
+                            // `L_se` directly into `se` is exact.
+                            let mut prim_stop = outer_stop.clone();
+                            prim_stop.insert(se);
+                            let prim_r = self.structure_from(prim, &prim_stop, scope_blocks);
+                            inside.push(prim_r);
+                        } else {
+                            // Divergent or mixed exit: paths inside `prim` that target `se` emit
+                            // `break L_se;`, while paths falling off `prim` to `outer_stop` must
+                            // jump past `se` via `break L_done;`.
+                            self.break_stack.push(BreakTarget {
+                                target: se,
+                                label: l,
+                                used_labeled: false,
+                                requires_label: true,
+                            });
+                            let prim_r = self.structure_from(prim, outer_stop, scope_blocks);
+                            self.break_stack.pop();
+                            inside.push(prim_r);
+                            if !region_always_exits(self.ir, prim_r) {
+                                let dl = *done_label.get_or_insert_with(|| self.alloc_label());
+                                used_done_label = true;
+                                self.used_labels.insert(dl);
+                                inside.push(self.ir.alloc_region(Region::Break(Some(dl))));
+                            }
+                        }
+                    } else if !region_always_exits(self.ir, result_region) {
+                        let dl = *done_label.get_or_insert_with(|| self.alloc_label());
+                        used_done_label = true;
+                        self.used_labels.insert(dl);
+                        inside.push(self.ir.alloc_region(Region::Break(Some(dl))));
                     }
+                } else if !region_always_exits(self.ir, result_region) {
+                    let dl = *done_label.get_or_insert_with(|| self.alloc_label());
+                    used_done_label = true;
+                    self.used_labels.insert(dl);
+                    inside.push(self.ir.alloc_region(Region::Break(Some(dl))));
                 }
+
                 let inner_seq = self.make_seq(inside);
                 result_region = self.ir.alloc_region(Region::LabeledBlock {
                     label: l,
                     body: inner_seq,
                 });
                 cur_next = Some(se);
+            }
+
+            if used_done_label {
+                let dl = done_label.unwrap();
+                let mut outer_items = vec![result_region];
+                if let Some(last_se) = cur_next {
+                    if !outer_stop.contains(&last_se) {
+                        let last_r = self.structure_from(last_se, outer_stop, scope_blocks);
+                        outer_items.push(last_r);
+                    }
+                }
+                let outer_seq = self.make_seq(outer_items);
+                result_region = self.ir.alloc_region(Region::LabeledBlock {
+                    label: dl,
+                    body: outer_seq,
+                });
+                cur_next = None;
             }
             (result_region, cur_next)
         }
@@ -1299,6 +1424,7 @@ impl<'a> Structurer<'a> {
             target: switch_break_target.unwrap_or(BlockId(u32::MAX)),
             label: sw_label,
             used_labeled: false,
+            requires_label: false,
         });
 
         // Any edge copies on `curr -> case_target` where `case_target` can be fallen into from
@@ -1385,7 +1511,97 @@ impl<'a> Structurer<'a> {
     }
 }
 
-/// Fallback structured state machine for irreducible CFGs (100% semantically exact).
+fn find_or_alloc_handler_exception_var(
+    ir: &mut MethodIr,
+    hb: BlockId,
+    catch_type: Option<&str>,
+) -> VarId {
+    let start_pc = ir.block(hb).start_pc;
+    for v in &ir.values {
+        if matches!(v.op, ValueOp::CaughtException { .. }) && v.pc == Some(start_pc) {
+            if let Some(var) = v.bound_var {
+                return var;
+            }
+        }
+    }
+    let ty = catch_type
+        .map(|c| JType::Object(c.to_string()))
+        .unwrap_or_else(JType::java_lang_throwable);
+    let idx = ir.vars.len();
+    ir.alloc_var(format!("ex_{idx}"), ty, VarKind::CatchException, None, false)
+}
+
+fn value_may_throw_checked(ir: &MethodIr, vid: ValueId, depth: usize) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    match &ir.val(vid).op {
+        ValueOp::Invoke { .. } | ValueOp::NewObject { .. } | ValueOp::InvokeDynamic { .. } => true,
+        other => MethodIr::value_operands(other)
+            .into_iter()
+            .any(|op| value_may_throw_checked(ir, op, depth + 1)),
+    }
+}
+
+fn block_may_throw_checked(ir: &MethodIr, bid: BlockId) -> bool {
+    let bb = ir.block(bid);
+    for &sid in &bb.stmts {
+        match &ir.stmt(sid).stmt {
+            Stmt::SuperOrThisInit { .. } => return true,
+            Stmt::Eval(v) | Stmt::AssignVar { value: v, .. } | Stmt::PutStatic { value: v, .. } => {
+                if value_may_throw_checked(ir, *v, 0) {
+                    return true;
+                }
+            }
+            Stmt::PutField { object, value, .. } => {
+                if value_may_throw_checked(ir, *object, 0)
+                    || value_may_throw_checked(ir, *value, 0)
+                {
+                    return true;
+                }
+            }
+            Stmt::ArrayStore {
+                array,
+                index,
+                value,
+                ..
+            } => {
+                if value_may_throw_checked(ir, *array, 0)
+                    || value_may_throw_checked(ir, *index, 0)
+                    || value_may_throw_checked(ir, *value, 0)
+                {
+                    return true;
+                }
+            }
+            Stmt::CompoundAssign { rhs, .. } => {
+                if value_may_throw_checked(ir, *rhs, 0) {
+                    return true;
+                }
+            }
+            Stmt::MonitorEnter(v) | Stmt::MonitorExit(v) => {
+                if value_may_throw_checked(ir, *v, 0) {
+                    return true;
+                }
+            }
+            Stmt::StoreSlot { value, .. } => {
+                if value_may_throw_checked(ir, *value, 0) {
+                    return true;
+                }
+            }
+            Stmt::IncDec { .. } | Stmt::Nop => {}
+        }
+    }
+    match &bb.terminator {
+        Terminator::Throw(_) => true,
+        Terminator::Return(Some(v)) => value_may_throw_checked(ir, *v, 0),
+        Terminator::CondBranch { cond, .. } => value_may_throw_checked(ir, *cond, 0),
+        Terminator::Switch { selector, .. } => value_may_throw_checked(ir, *selector, 0),
+        _ => false,
+    }
+}
+
+/// Fallback structured state machine for irreducible CFGs (100% semantically exact,
+/// including exception-table dispatch when `ir.exception_handlers` is non-empty).
 fn build_state_machine_region(ir: &mut MethodIr) -> RegionId {
     let state_var = ir.alloc_var(
         "__jprism_state".to_string(),
@@ -1513,11 +1729,81 @@ fn build_state_machine_region(ir: &mut MethodIr) -> RegionId {
             }
         }
 
-        let body = if case_parts.len() == 1 {
+        let mut body = if case_parts.len() == 1 {
             case_parts[0]
         } else {
             ir.alloc_region(Region::Seq(case_parts))
         };
+
+        // Wrap blocks covered by exception handlers in a `try/catch` dispatching to `hb`!
+        let mut raw_handlers: Vec<(Option<String>, BlockId)> = Vec::new();
+        for eh in &ir.exception_handlers {
+            if eh.try_blocks.contains(&bid) {
+                raw_handlers.push((eh.catch_type.clone(), eh.handler_block));
+            }
+        }
+        if !raw_handlers.is_empty() {
+            let may_throw_checked = block_may_throw_checked(ir, bid);
+            let mut seen_types: HashSet<String> = HashSet::new();
+            let mut seen_throwable = false;
+            let mut catches = Vec::new();
+            for (ct, hb) in raw_handlers {
+                if seen_throwable {
+                    break;
+                }
+                let is_broad = matches!(
+                    ct.as_deref(),
+                    None | Some("java/lang/Throwable")
+                        | Some("java/lang/Exception")
+                        | Some("java/lang/RuntimeException")
+                        | Some("java/lang/Error")
+                );
+                if !may_throw_checked && !is_broad {
+                    continue;
+                }
+                match ct.as_deref() {
+                    None | Some("java/lang/Throwable") => {
+                        seen_throwable = true;
+                    }
+                    Some(t) => {
+                        if !seen_types.insert(t.to_string()) {
+                            continue;
+                        }
+                    }
+                }
+                let ex_var = find_or_alloc_handler_exception_var(ir, hb, ct.as_deref());
+                let tv = ir.alloc_value(
+                    JType::Int,
+                    ValueOp::Const(Literal::Int(hb.0 as i32)),
+                    None,
+                );
+                let set_st = ir.alloc_stmt(
+                    Stmt::AssignVar {
+                        var: state_var,
+                        value: tv,
+                    },
+                    None,
+                );
+                let blk = ir.alloc_region(Region::Block {
+                    stmts: vec![set_st],
+                });
+                let brk = ir.alloc_region(Region::Break(None));
+                let cbody = ir.alloc_region(Region::Seq(vec![blk, brk]));
+                catches.push(CatchRegion {
+                    catch_type: ct,
+                    exception_var: ex_var,
+                    body: cbody,
+                });
+            }
+            if !catches.is_empty() {
+                body = ir.alloc_region(Region::TryCatch {
+                    try_body: body,
+                    catches,
+                    finally_body: None,
+                });
+            }
+        }
+
         cases.push(SwitchCaseRegion {
             keys: vec![SwitchCaseKey::Int(bi as i32)],
             is_default: false,
@@ -4664,32 +4950,32 @@ fn replace_trailing_var_assign_with_return(
 fn recover_simple_finally(ir: &mut MethodIr, rid: RegionId) -> RegionId {
     match ir.region(rid).clone() {
         Region::Seq(items) => {
-            let mapped: Vec<RegionId> = items
+            let mut work: Vec<RegionId> = items
                 .into_iter()
                 .map(|r| recover_simple_finally(ir, r))
                 .collect();
-            let mut out = Vec::with_capacity(mapped.len());
-            let mut i = 0;
-            while i < mapped.len() {
-                if i + 1 < mapped.len() {
-                    if let Some((merged_try, rem_opt)) =
-                        try_match_simple_finally(ir, mapped[i], mapped[i + 1])
+            // Process right-to-left so trailing `try/finally` blocks are already recovered before
+            // an earlier `try/catch/finally` compares its inlined post-cleanup continuation tail!
+            let mut i = work.len();
+            while i > 0 {
+                i -= 1;
+                if i + 1 < work.len() {
+                    if let Some((merged_try, consumed, rem_opt)) =
+                        try_match_simple_finally(ir, work[i], &work[i + 1..])
                     {
-                        out.push(merged_try);
+                        let mut repl = Vec::with_capacity(2);
+                        repl.push(merged_try);
                         if let Some(rem) = rem_opt {
-                            out.push(rem);
+                            repl.push(rem);
                         }
-                        i += 2;
-                        continue;
+                        work.splice(i..=i + consumed, repl);
                     }
                 }
-                out.push(mapped[i]);
-                i += 1;
             }
-            match out.len() {
+            match work.len() {
                 0 => ir.alloc_region(Region::Empty),
-                1 => out[0],
-                _ => ir.alloc_region(Region::Seq(out)),
+                1 => work[0],
+                _ => ir.alloc_region(Region::Seq(work)),
             }
         }
         Region::If {
@@ -4773,11 +5059,17 @@ fn recover_simple_finally(ir: &mut MethodIr, rid: RegionId) -> RegionId {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct SplitSlotMatch {
+    /// At most one `(normal_var -> catch_all_var)` split-slot mapping on the same JVM slot.
+    pair: Option<(VarId, VarId)>,
+}
+
 fn try_match_simple_finally(
     ir: &mut MethodIr,
     try_rid: RegionId,
-    after_rid: RegionId,
-) -> Option<(RegionId, Option<RegionId>)> {
+    after_slice: &[RegionId],
+) -> Option<(RegionId, usize, Option<RegionId>)> {
     let Region::TryCatch {
         try_body,
         catches,
@@ -4786,88 +5078,193 @@ fn try_match_simple_finally(
     else {
         return None;
     };
-    if catches.len() != 1 || catches[0].catch_type.is_some() {
+    if catches.is_empty() || after_slice.is_empty() {
         return None;
     }
-    // Extract single statement `fin_sid` followed by `throw e0;` inside `catches[0].body`
-    let ex_var = catches[0].exception_var;
-    let fin_sid = extract_single_stmt_before_rethrow(ir, catches[0].body, ex_var)?;
+    let last_idx = catches.len() - 1;
+    if catches[last_idx].catch_type.is_some() {
+        return None;
+    }
+    // Preceding catches must all be typed (not catch-all).
+    if catches[..last_idx].iter().any(|c| c.catch_type.is_none()) {
+        return None;
+    }
 
-    // Only match if `try_body` has no escaping return/break/continue (so we never double-execute `finally`!)
-    // EXCEPT allow `PutStatic` in `<clinit>` when every branch in an inner `TryCatch` ends with the same `PutStatic`!
-    let (norm_sid, rem_opt) = peel_first_stmt_from_region(ir, after_rid)?;
+    let ex_var = catches[last_idx].exception_var;
+    let cleanup_items = extract_cleanup_before_rethrow(ir, catches[last_idx].body, ex_var)?;
 
-    // Case 1: Identical single-statement `finally` (e.g. `lock.unlock();`, `stream.close();`, `PutStatic(F, v)`)
-    if !region_has_escaping_exit(ir, try_body, 0) && stmts_structurally_equal(ir, fin_sid, norm_sid)
-    {
-        let fin_reg = ir.alloc_region(Region::Block {
-            stmts: vec![fin_sid],
-        });
-        let merged = if let Region::TryCatch {
-            try_body: inner_tb,
-            catches: inner_catches,
-            finally_body: None,
-        } = ir.region(try_body).clone()
+    // Ensure `ex_var` is not referenced inside the extracted cleanup body itself.
+    let mut cleanup_counts = HashMap::new();
+    for &cr in &cleanup_items {
+        count_region_var_mentions(ir, cr, &mut cleanup_counts);
+    }
+    if cleanup_counts.get(&ex_var).copied().unwrap_or(0) != 0 {
+        return None;
+    }
+
+    // Case 1: General `try { ... } [catch (T e) { ... }] finally { cleanup... }`
+    // Supports single-statement, multi-statement, and structured (`if`/`else`, `synchronized`)
+    // cleanup bodies, preceding empty/non-empty typed catches (including `catch (Throwable)`),
+    // and split-slot SSA locals on the same physical JVM slot.
+    if !region_has_escaping_exit(ir, try_body, 0) {
+        let mut split = SplitSlotMatch::default();
+        if let Some((consumed, rem_opt)) =
+            peel_matching_cleanup_prefix(ir, after_slice, &cleanup_items, &mut split, true)
         {
-            ir.alloc_region(Region::TryCatch {
-                try_body: inner_tb,
-                catches: inner_catches,
-                finally_body: Some(fin_reg),
-            })
-        } else {
-            ir.alloc_region(Region::TryCatch {
-                try_body,
-                catches: Vec::new(),
-                finally_body: Some(fin_reg),
-            })
-        };
-        return Some((merged, rem_opt));
+            // Collect the full post-cleanup continuation (`rem_opt` plus any trailing siblings in
+            // `after_slice[consumed..]`) because `structure_try_group` picks the normal-exit
+            // `finally` block as `follow`, causing typed catch handlers to inline both `cleanup`
+            // and the shared post-finally continuation (e.g. `return;` or downstream statements).
+            let mut post_cleanup_tail = Vec::new();
+            if let Some(r) = rem_opt {
+                flatten_non_empty_regions(ir, r, &mut post_cleanup_tail);
+            }
+            for &r in &after_slice[consumed..] {
+                flatten_non_empty_regions(ir, r, &mut post_cleanup_tail);
+            }
+
+            // Verify preceding typed catches (if any) each end with `cleanup` (optionally followed
+            // by the exact same `post_cleanup_tail`) and contain no other escaping exits.
+            let mut stripped_catches = Vec::with_capacity(last_idx);
+            let mut catches_ok = true;
+            for c in &catches[..last_idx] {
+                let mut body_for_cleanup = c.body;
+                if !post_cleanup_tail.is_empty() {
+                    let mut tail_split = SplitSlotMatch::default();
+                    if let Some(without_tail) = strip_matching_cleanup_suffix(
+                        ir,
+                        body_for_cleanup,
+                        &post_cleanup_tail,
+                        &mut tail_split,
+                    ) {
+                        if tail_split.pair.is_none() {
+                            body_for_cleanup = without_tail;
+                        }
+                    }
+                }
+                if region_has_escaping_exit(ir, body_for_cleanup, 0) {
+                    catches_ok = false;
+                    break;
+                }
+                let mut catch_split = SplitSlotMatch::default();
+                let Some(stripped_body) = strip_matching_cleanup_suffix(
+                    ir,
+                    body_for_cleanup,
+                    &cleanup_items,
+                    &mut catch_split,
+                ) else {
+                    catches_ok = false;
+                    break;
+                };
+                if catch_split.pair.is_some() || region_has_escaping_exit(ir, stripped_body, 0) {
+                    catches_ok = false;
+                    break;
+                }
+                stripped_catches.push(CatchRegion {
+                    catch_type: c.catch_type.clone(),
+                    exception_var: c.exception_var,
+                    body: stripped_body,
+                });
+            }
+
+            if catches_ok {
+                let mut split_ok = true;
+                if let Some((inner_var, outer_var)) = split.pair {
+                    split_ok = verify_and_rebind_split_slot(
+                        ir,
+                        try_body,
+                        &catches[..last_idx],
+                        &cleanup_items,
+                        inner_var,
+                        outer_var,
+                    );
+                }
+                if split_ok {
+                    let fin_reg = if cleanup_items.len() == 1 {
+                        cleanup_items[0]
+                    } else {
+                        ir.alloc_region(Region::Seq(cleanup_items))
+                    };
+                    let merged = if stripped_catches.is_empty() {
+                        if let Region::TryCatch {
+                            try_body: inner_tb,
+                            catches: inner_catches,
+                            finally_body: None,
+                        } = ir.region(try_body).clone()
+                        {
+                            ir.alloc_region(Region::TryCatch {
+                                try_body: inner_tb,
+                                catches: inner_catches,
+                                finally_body: Some(fin_reg),
+                            })
+                        } else {
+                            ir.alloc_region(Region::TryCatch {
+                                try_body,
+                                catches: Vec::new(),
+                                finally_body: Some(fin_reg),
+                            })
+                        }
+                    } else {
+                        ir.alloc_region(Region::TryCatch {
+                            try_body,
+                            catches: stripped_catches,
+                            finally_body: Some(fin_reg),
+                        })
+                    };
+                    return Some((merged, consumed, rem_opt));
+                }
+            }
+        }
     }
 
     // Case 2: `<clinit>` `static final` `PutStatic(owner, field, var)` where inner `TryCatch` catch
     // branches also end with `PutStatic(owner, field, rhs)` after assigning `var = rhs` (e.g. `LdapURL`!)
-    if ir.is_clinit {
-        if let Stmt::PutStatic {
-            owner: fo,
-            name: fnm,
-            value: fv,
-            ..
-        } = ir.stmt(fin_sid).stmt.clone()
-        {
-            if let Some(fvar) = val_as_var(ir, fv) {
-                let norm_matches = matches!(
-                    &ir.stmt(norm_sid).stmt,
-                    Stmt::PutStatic { owner, name, .. } if *owner == fo && *name == fnm
-                );
-                if norm_matches {
-                    if let Region::TryCatch {
-                        try_body: inner_tb,
-                        catches: mut inner_catches,
-                        finally_body: None,
-                    } = ir.region(try_body).clone()
-                    {
-                        let mut ok = !region_has_escaping_exit(ir, inner_tb, 0);
-                        for c in &mut inner_catches {
-                            if let Some(stripped) =
-                                strip_trailing_putstatic_and_return(ir, c.body, &fo, &fnm)
-                            {
-                                c.body = stripped;
-                            }
-                            if region_has_escaping_exit(ir, c.body, 0) {
-                                ok = false;
-                            }
-                        }
-                        if ok {
-                            let _ = fvar;
-                            let fin_reg = ir.alloc_region(Region::Block {
-                                stmts: vec![fin_sid],
-                            });
-                            let merged = ir.alloc_region(Region::TryCatch {
+    if ir.is_clinit && catches.len() == 1 {
+        if let Some(fin_sid) = extract_single_stmt_before_rethrow(ir, catches[0].body, ex_var) {
+            if let Some((norm_sid, rem_opt)) = peel_first_stmt_from_region(ir, after_slice[0]) {
+                if let Stmt::PutStatic {
+                    owner: fo,
+                    name: fnm,
+                    value: fv,
+                    ..
+                } = ir.stmt(fin_sid).stmt.clone()
+                {
+                    if let Some(fvar) = val_as_var(ir, fv) {
+                        let norm_matches = matches!(
+                            &ir.stmt(norm_sid).stmt,
+                            Stmt::PutStatic { owner, name, .. } if *owner == fo && *name == fnm
+                        );
+                        if norm_matches {
+                            if let Region::TryCatch {
                                 try_body: inner_tb,
-                                catches: inner_catches,
-                                finally_body: Some(fin_reg),
-                            });
-                            return Some((merged, rem_opt));
+                                catches: mut inner_catches,
+                                finally_body: None,
+                            } = ir.region(try_body).clone()
+                            {
+                                let mut ok = !region_has_escaping_exit(ir, inner_tb, 0);
+                                for c in &mut inner_catches {
+                                    if let Some(stripped) =
+                                        strip_trailing_putstatic_and_return(ir, c.body, &fo, &fnm)
+                                    {
+                                        c.body = stripped;
+                                    }
+                                    if region_has_escaping_exit(ir, c.body, 0) {
+                                        ok = false;
+                                    }
+                                }
+                                if ok {
+                                    let _ = fvar;
+                                    let fin_reg = ir.alloc_region(Region::Block {
+                                        stmts: vec![fin_sid],
+                                    });
+                                    let merged = ir.alloc_region(Region::TryCatch {
+                                        try_body: inner_tb,
+                                        catches: inner_catches,
+                                        finally_body: Some(fin_reg),
+                                    });
+                                    return Some((merged, 1, rem_opt));
+                                }
+                            }
                         }
                     }
                 }
@@ -4876,6 +5273,864 @@ fn try_match_simple_finally(
     }
 
     None
+}
+
+fn flatten_non_empty_regions(ir: &MethodIr, rid: RegionId, out: &mut Vec<RegionId>) {
+    match ir.region(rid) {
+        Region::Empty => {}
+        Region::Block { stmts } => {
+            if stmts.iter().any(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop)) {
+                out.push(rid);
+            }
+        }
+        Region::Seq(items) => {
+            for &r in items {
+                flatten_non_empty_regions(ir, r, out);
+            }
+        }
+        _ => out.push(rid),
+    }
+}
+
+fn extract_cleanup_before_rethrow(
+    ir: &MethodIr,
+    rid: RegionId,
+    ex_var: VarId,
+) -> Option<Vec<RegionId>> {
+    let mut flat = Vec::new();
+    flatten_non_empty_regions(ir, rid, &mut flat);
+    if flat.len() < 2 || flat.len() > 17 {
+        return None;
+    }
+    let last = *flat.last()?;
+    if !matches!(ir.region(last), Region::Throw(v) if val_is_var(ir, *v, ex_var)) {
+        return None;
+    }
+    flat.pop();
+    Some(flat)
+}
+
+fn peel_matching_cleanup_prefix(
+    ir: &mut MethodIr,
+    after_slice: &[RegionId],
+    cleanup_items: &[RegionId],
+    split: &mut SplitSlotMatch,
+    allow_split: bool,
+) -> Option<(usize, Option<RegionId>)> {
+    if cleanup_items.is_empty() || after_slice.is_empty() {
+        return None;
+    }
+    // Special case: single cleanup `Region::Block` may match a prefix of statements inside
+    // the first `Region::Block` of `after_slice[0]`.
+    if cleanup_items.len() == 1 {
+        if let Region::Block { stmts: c_stmts } = ir.region(cleanup_items[0]).clone() {
+            let live_c: Vec<StmtId> = c_stmts
+                .into_iter()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            if !live_c.is_empty() {
+                if let Some((rem_opt, matched_split)) =
+                    peel_stmt_prefix_from_region(ir, after_slice[0], &live_c, *split, allow_split)
+                {
+                    *split = matched_split;
+                    return Some((1, rem_opt));
+                }
+            }
+        }
+    }
+
+    // General case: flatten consecutive regions from `after_slice` until we have enough items
+    // to match `cleanup_items` 1-to-1!
+    let mut flat_items: Vec<RegionId> = Vec::new();
+    let mut consumed = 0usize;
+    for &r in after_slice {
+        consumed += 1;
+        flatten_non_empty_regions(ir, r, &mut flat_items);
+        if flat_items.len() >= cleanup_items.len() {
+            break;
+        }
+    }
+    if flat_items.len() < cleanup_items.len() {
+        return None;
+    }
+    let mut trial_split = *split;
+    for (norm_r, clean_r) in flat_items.iter().zip(cleanup_items.iter()) {
+        if !regions_structurally_match(ir, *norm_r, *clean_r, &mut trial_split, allow_split, 0) {
+            return None;
+        }
+    }
+    *split = trial_split;
+    let rem_items = &flat_items[cleanup_items.len()..];
+    let rem_opt = match rem_items.len() {
+        0 => None,
+        1 => Some(rem_items[0]),
+        _ => Some(ir.alloc_region(Region::Seq(rem_items.to_vec()))),
+    };
+    Some((consumed, rem_opt))
+}
+
+fn peel_stmt_prefix_from_region(
+    ir: &mut MethodIr,
+    rid: RegionId,
+    clean_stmts: &[StmtId],
+    mut split: SplitSlotMatch,
+    allow_split: bool,
+) -> Option<(Option<RegionId>, SplitSlotMatch)> {
+    match ir.region(rid).clone() {
+        Region::Block { stmts } => {
+            let live: Vec<StmtId> = stmts
+                .into_iter()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            if live.len() < clean_stmts.len() {
+                return None;
+            }
+            for (&ns, &cs) in live.iter().zip(clean_stmts.iter()) {
+                if !stmts_match_with_split(ir, ns, cs, &mut split, allow_split) {
+                    return None;
+                }
+            }
+            let rem = if live.len() > clean_stmts.len() {
+                Some(ir.alloc_region(Region::Block {
+                    stmts: live[clean_stmts.len()..].to_vec(),
+                }))
+            } else {
+                None
+            };
+            Some((rem, split))
+        }
+        Region::Seq(mut items) => {
+            let pos = items
+                .iter()
+                .position(|&r| !matches!(ir.region(r), Region::Empty))?;
+            let (rem_first, matched_split) =
+                peel_stmt_prefix_from_region(ir, items[pos], clean_stmts, split, allow_split)?;
+            let mut rest = Vec::with_capacity(items.len());
+            if let Some(rf) = rem_first {
+                rest.push(rf);
+            }
+            rest.extend(items.drain(pos + 1..));
+            let rem = match rest.len() {
+                0 => None,
+                1 => Some(rest[0]),
+                _ => Some(ir.alloc_region(Region::Seq(rest))),
+            };
+            Some((rem, matched_split))
+        }
+        _ => None,
+    }
+}
+
+fn strip_matching_cleanup_suffix(
+    ir: &mut MethodIr,
+    body_rid: RegionId,
+    cleanup_items: &[RegionId],
+    split: &mut SplitSlotMatch,
+) -> Option<RegionId> {
+    let mut flat = Vec::new();
+    flatten_non_empty_regions(ir, body_rid, &mut flat);
+    if flat.is_empty() || cleanup_items.is_empty() {
+        return None;
+    }
+    // Single-block suffix match inside the last block
+    if cleanup_items.len() == 1 {
+        if let Region::Block { stmts: c_stmts } = ir.region(cleanup_items[0]).clone() {
+            let live_c: Vec<StmtId> = c_stmts
+                .into_iter()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            if !live_c.is_empty() {
+                if let Some(&last_r) = flat.last() {
+                    if let Region::Block { stmts: b_stmts } = ir.region(last_r).clone() {
+                        let live_b: Vec<StmtId> = b_stmts
+                            .into_iter()
+                            .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                            .collect();
+                        if live_b.len() >= live_c.len() {
+                            let start = live_b.len() - live_c.len();
+                            let mut trial = *split;
+                            let all_ok = live_b[start..]
+                                .iter()
+                                .zip(live_c.iter())
+                                .all(|(&ns, &cs)| {
+                                    stmts_match_with_split(ir, ns, cs, &mut trial, false)
+                                });
+                            if all_ok {
+                                *split = trial;
+                                flat.pop();
+                                if start > 0 {
+                                    flat.push(ir.alloc_region(Region::Block {
+                                        stmts: live_b[..start].to_vec(),
+                                    }));
+                                }
+                                return Some(match flat.len() {
+                                    0 => ir.alloc_region(Region::Empty),
+                                    1 => flat[0],
+                                    _ => ir.alloc_region(Region::Seq(flat)),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if flat.len() < cleanup_items.len() {
+        return None;
+    }
+    let start = flat.len() - cleanup_items.len();
+    let mut trial = *split;
+    for (&nr, &cr) in flat[start..].iter().zip(cleanup_items.iter()) {
+        if !regions_structurally_match(ir, nr, cr, &mut trial, false, 0) {
+            return None;
+        }
+    }
+    *split = trial;
+    flat.truncate(start);
+    Some(match flat.len() {
+        0 => ir.alloc_region(Region::Empty),
+        1 => flat[0],
+        _ => ir.alloc_region(Region::Seq(flat)),
+    })
+}
+
+fn verify_and_rebind_split_slot(
+    ir: &mut MethodIr,
+    try_body: RegionId,
+    preceding_catches: &[CatchRegion],
+    cleanup_items: &[RegionId],
+    inner_var: VarId,
+    outer_var: VarId,
+) -> bool {
+    if inner_var == outer_var {
+        return true;
+    }
+    let iv = ir.var(inner_var);
+    let ov = ir.var(outer_var);
+    if !matches!(iv.kind, VarKind::Local | VarKind::Temp)
+        || !matches!(ov.kind, VarKind::Local | VarKind::Temp)
+        || iv.slot_hint.is_none()
+        || iv.slot_hint != ov.slot_hint
+        || iv.ty != ov.ty
+    {
+        return false;
+    }
+    // `inner_var` must not appear in any catch body or in the catch-all cleanup itself.
+    let mut c_counts = HashMap::new();
+    for c in preceding_catches {
+        count_region_var_mentions(ir, c.body, &mut c_counts);
+    }
+    for &cr in cleanup_items {
+        count_region_var_mentions(ir, cr, &mut c_counts);
+    }
+    if c_counts.get(&inner_var).copied().unwrap_or(0) != 0 {
+        return false;
+    }
+    // Path A: every `AssignVar { var: inner_var, value }` inside `try_body` is paired in lockstep
+    // with an adjacent `AssignVar { var: outer_var, value2 }` of equal value in the same block
+    // (jprism's exception-edge Phi representation).
+    let mut inner_writes = 0usize;
+    if try_body_has_lockstep_writes(ir, try_body, inner_var, outer_var, &mut inner_writes)
+        && inner_writes > 0
+    {
+        return true;
+    }
+    // Path B: every write to `inner_var` in `try_body` occurs in a tail position with no later
+    // throwing operations and no reads of `inner_var` inside `try_body`; rebind those tail stores
+    // to `outer_var`.
+    let mut tail_stores = Vec::new();
+    if collect_tail_split_slot_stores(ir, try_body, inner_var, true, &mut tail_stores)
+        && !tail_stores.is_empty()
+    {
+        for sid in tail_stores {
+            if let Stmt::AssignVar { var, .. } = &mut ir.stmt_mut(sid).stmt {
+                *var = outer_var;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn try_body_has_lockstep_writes(
+    ir: &MethodIr,
+    rid: RegionId,
+    inner_var: VarId,
+    outer_var: VarId,
+    write_count: &mut usize,
+) -> bool {
+    match ir.region(rid) {
+        Region::Empty | Region::Break(_) | Region::Continue(_) | Region::Return(_) | Region::Throw(_) => true,
+        Region::Block { stmts } => {
+            let live: Vec<StmtId> = stmts
+                .iter()
+                .copied()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            for (idx, &sid) in live.iter().enumerate() {
+                match &ir.stmt(sid).stmt {
+                    Stmt::AssignVar { var, value } if *var == inner_var => {
+                        *write_count += 1;
+                        let prev_matches = idx > 0
+                            && matches!(
+                                &ir.stmt(live[idx - 1]).stmt,
+                                Stmt::AssignVar { var: pv, value: pval }
+                                    if *pv == outer_var
+                                        && values_structurally_equal(ir, *value, *pval, 0)
+                            );
+                        let next_matches = idx + 1 < live.len()
+                            && matches!(
+                                &ir.stmt(live[idx + 1]).stmt,
+                                Stmt::AssignVar { var: nv, value: nval }
+                                    if *nv == outer_var
+                                        && values_structurally_equal(ir, *value, *nval, 0)
+                            );
+                        if !prev_matches && !next_matches {
+                            return false;
+                        }
+                    }
+                    Stmt::CompoundAssign { var, .. } | Stmt::IncDec { var, .. }
+                        if *var == inner_var =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+        Region::Seq(items) => items
+            .iter()
+            .all(|&r| try_body_has_lockstep_writes(ir, r, inner_var, outer_var, write_count)),
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            try_body_has_lockstep_writes(ir, *then_region, inner_var, outer_var, write_count)
+                && else_region.map_or(true, |e| {
+                    try_body_has_lockstep_writes(ir, e, inner_var, outer_var, write_count)
+                })
+        }
+        Region::Loop { body, .. }
+        | Region::Synchronized { body, .. }
+        | Region::LabeledBlock { body, .. } => {
+            try_body_has_lockstep_writes(ir, *body, inner_var, outer_var, write_count)
+        }
+        Region::Switch { cases, .. } => cases
+            .iter()
+            .all(|c| try_body_has_lockstep_writes(ir, c.body, inner_var, outer_var, write_count)),
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        }
+        | Region::TryWithResources {
+            try_body,
+            catches,
+            finally_body,
+            ..
+        } => {
+            try_body_has_lockstep_writes(ir, *try_body, inner_var, outer_var, write_count)
+                && catches.iter().all(|c| {
+                    try_body_has_lockstep_writes(ir, c.body, inner_var, outer_var, write_count)
+                })
+                && finally_body.map_or(true, |f| {
+                    try_body_has_lockstep_writes(ir, f, inner_var, outer_var, write_count)
+                })
+        }
+    }
+}
+
+fn collect_tail_split_slot_stores(
+    ir: &MethodIr,
+    rid: RegionId,
+    inner_var: VarId,
+    in_tail: bool,
+    out: &mut Vec<StmtId>,
+) -> bool {
+    match ir.region(rid) {
+        Region::Empty => true,
+        Region::Block { stmts } => {
+            let live: Vec<StmtId> = stmts
+                .iter()
+                .copied()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            for (idx, &sid) in live.iter().enumerate() {
+                let is_last = idx + 1 == live.len();
+                match &ir.stmt(sid).stmt {
+                    Stmt::AssignVar { var, value } if *var == inner_var => {
+                        if !in_tail || !is_last {
+                            return false;
+                        }
+                        let mut m = HashMap::new();
+                        count_value_var_mentions(ir, *value, &mut m);
+                        if m.get(&inner_var).copied().unwrap_or(0) != 0 {
+                            return false;
+                        }
+                        out.push(sid);
+                    }
+                    _ => {
+                        let mut m = HashMap::new();
+                        count_stmt_var_mentions(ir, sid, &mut m);
+                        if m.get(&inner_var).copied().unwrap_or(0) != 0 {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        Region::Seq(items) => {
+            let live: Vec<RegionId> = items
+                .iter()
+                .copied()
+                .filter(|&r| !matches!(ir.region(r), Region::Empty))
+                .collect();
+            for (idx, &r) in live.iter().enumerate() {
+                let is_last = idx + 1 == live.len();
+                if !collect_tail_split_slot_stores(ir, r, inner_var, in_tail && is_last, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let mut m = HashMap::new();
+            count_value_var_mentions(ir, *cond, &mut m);
+            if m.get(&inner_var).copied().unwrap_or(0) != 0 {
+                return false;
+            }
+            collect_tail_split_slot_stores(ir, *then_region, inner_var, in_tail, out)
+                && else_region.map_or(true, |e| {
+                    collect_tail_split_slot_stores(ir, e, inner_var, in_tail, out)
+                })
+        }
+        _ => {
+            let mut m = HashMap::new();
+            count_region_var_mentions(ir, rid, &mut m);
+            m.get(&inner_var).copied().unwrap_or(0) == 0
+        }
+    }
+}
+
+fn regions_structurally_match(
+    ir: &MethodIr,
+    a: RegionId,
+    b: RegionId,
+    split: &mut SplitSlotMatch,
+    allow_split: bool,
+    depth: usize,
+) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    match (ir.region(a), ir.region(b)) {
+        (Region::Empty, Region::Empty) => true,
+        (Region::Block { stmts: sa }, Region::Block { stmts: sb }) => {
+            let la: Vec<StmtId> = sa
+                .iter()
+                .copied()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            let lb: Vec<StmtId> = sb
+                .iter()
+                .copied()
+                .filter(|&s| !matches!(ir.stmt(s).stmt, Stmt::Nop))
+                .collect();
+            la.len() == lb.len()
+                && la
+                    .iter()
+                    .zip(lb.iter())
+                    .all(|(&x, &y)| stmts_match_with_split(ir, x, y, split, allow_split))
+        }
+        (Region::Seq(_), _) | (_, Region::Seq(_)) => {
+            let mut fa = Vec::new();
+            let mut fb = Vec::new();
+            flatten_non_empty_regions(ir, a, &mut fa);
+            flatten_non_empty_regions(ir, b, &mut fb);
+            fa.len() == fb.len()
+                && fa.iter().zip(fb.iter()).all(|(&x, &y)| {
+                    regions_structurally_match(ir, x, y, split, allow_split, depth + 1)
+                })
+        }
+        (
+            Region::If {
+                cond: ca,
+                then_region: ta,
+                else_region: ea,
+            },
+            Region::If {
+                cond: cb,
+                then_region: tb,
+                else_region: eb,
+            },
+        ) => {
+            let mut direct_split = *split;
+            if values_match_with_split(ir, *ca, *cb, &mut direct_split, allow_split, 0)
+                && regions_structurally_match(ir, *ta, *tb, &mut direct_split, allow_split, depth + 1)
+                && match (ea, eb) {
+                    (Some(x), Some(y)) => regions_structurally_match(
+                        ir,
+                        *x,
+                        *y,
+                        &mut direct_split,
+                        allow_split,
+                        depth + 1,
+                    ),
+                    (None, None) => true,
+                    _ => false,
+                }
+            {
+                *split = direct_split;
+                return true;
+            }
+            // Also handle swapped polarity `if (!c) { B } else { A }` vs `if (c) { A } else { B }`.
+            if let (Some(x), Some(y)) = (ea, eb) {
+                let mut inv_split = *split;
+                if values_are_negated_match(ir, *ca, *cb, &mut inv_split, allow_split)
+                    && regions_structurally_match(
+                        ir,
+                        *ta,
+                        *y,
+                        &mut inv_split,
+                        allow_split,
+                        depth + 1,
+                    )
+                    && regions_structurally_match(
+                        ir,
+                        *x,
+                        *tb,
+                        &mut inv_split,
+                        allow_split,
+                        depth + 1,
+                    )
+                {
+                    *split = inv_split;
+                    return true;
+                }
+            }
+            false
+        }
+        (
+            Region::Synchronized {
+                monitor: ma,
+                body: ba,
+            },
+            Region::Synchronized {
+                monitor: mb,
+                body: bb,
+            },
+        ) => {
+            values_match_with_split(ir, *ma, *mb, split, allow_split, 0)
+                && regions_structurally_match(ir, *ba, *bb, split, allow_split, depth + 1)
+        }
+        (
+            Region::TryCatch {
+                try_body: ta,
+                catches: ca,
+                finally_body: fa,
+            },
+            Region::TryCatch {
+                try_body: tb,
+                catches: cb,
+                finally_body: fb,
+            },
+        ) => {
+            ca.len() == cb.len()
+                && regions_structurally_match(ir, *ta, *tb, split, allow_split, depth + 1)
+                && ca.iter().zip(cb.iter()).all(|(x, y)| {
+                    x.catch_type == y.catch_type
+                        && regions_structurally_match(ir, x.body, y.body, split, allow_split, depth + 1)
+                })
+                && match (fa, fb) {
+                    (Some(x), Some(y)) => {
+                        regions_structurally_match(ir, *x, *y, split, allow_split, depth + 1)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        (
+            Region::TryWithResources {
+                resources: ra,
+                try_body: ta,
+                catches: ca,
+                finally_body: fa,
+            },
+            Region::TryWithResources {
+                resources: rb,
+                try_body: tb,
+                catches: cb,
+                finally_body: fb,
+            },
+        ) => {
+            ra.len() == rb.len()
+                && ca.len() == cb.len()
+                && ra.iter().zip(rb.iter()).all(|((va, ia), (vb, ib))| {
+                    va == vb && values_match_with_split(ir, *ia, *ib, split, allow_split, 0)
+                })
+                && regions_structurally_match(ir, *ta, *tb, split, allow_split, depth + 1)
+                && ca.iter().zip(cb.iter()).all(|(x, y)| {
+                    x.catch_type == y.catch_type
+                        && regions_structurally_match(ir, x.body, y.body, split, allow_split, depth + 1)
+                })
+                && match (fa, fb) {
+                    (Some(x), Some(y)) => {
+                        regions_structurally_match(ir, *x, *y, split, allow_split, depth + 1)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        (
+            Region::Loop {
+                kind: ka,
+                body: ba,
+                ..
+            },
+            Region::Loop {
+                kind: kb,
+                body: bb,
+                ..
+            },
+        ) => {
+            let kind_ok = match (ka, kb) {
+                (LoopKind::Infinite, LoopKind::Infinite) => true,
+                (LoopKind::While { cond: ca }, LoopKind::While { cond: cb })
+                | (LoopKind::DoWhile { cond: ca }, LoopKind::DoWhile { cond: cb }) => {
+                    values_match_with_split(ir, *ca, *cb, split, allow_split, 0)
+                }
+                (
+                    LoopKind::For {
+                        init: ia,
+                        cond: ca,
+                        update: ua,
+                    },
+                    LoopKind::For {
+                        init: ib,
+                        cond: cb,
+                        update: ub,
+                    },
+                ) => {
+                    let init_ok = match (ia, ib) {
+                        (Some(x), Some(y)) => stmts_match_with_split(ir, *x, *y, split, allow_split),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    let upd_ok = match (ua, ub) {
+                        (Some(x), Some(y)) => stmts_match_with_split(ir, *x, *y, split, allow_split),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    init_ok && values_match_with_split(ir, *ca, *cb, split, allow_split, 0) && upd_ok
+                }
+                (
+                    LoopKind::ForEach {
+                        elem_var: ea,
+                        iterable: ia,
+                        ..
+                    },
+                    LoopKind::ForEach {
+                        elem_var: eb,
+                        iterable: ib,
+                        ..
+                    },
+                ) => ea == eb && values_match_with_split(ir, *ia, *ib, split, allow_split, 0),
+                _ => false,
+            };
+            kind_ok && regions_structurally_match(ir, *ba, *bb, split, allow_split, depth + 1)
+        }
+        (
+            Region::Switch {
+                selector: sa,
+                cases: ca,
+                ..
+            },
+            Region::Switch {
+                selector: sb,
+                cases: cb,
+                ..
+            },
+        ) => {
+            ca.len() == cb.len()
+                && values_match_with_split(ir, *sa, *sb, split, allow_split, 0)
+                && ca.iter().zip(cb.iter()).all(|(x, y)| {
+                    x.keys == y.keys
+                        && x.is_default == y.is_default
+                        && regions_structurally_match(ir, x.body, y.body, split, allow_split, depth + 1)
+                })
+        }
+        (Region::LabeledBlock { body: ba, .. }, Region::LabeledBlock { body: bb, .. }) => {
+            regions_structurally_match(ir, *ba, *bb, split, allow_split, depth + 1)
+        }
+        (Region::Break(la), Region::Break(lb)) => la == lb,
+        (Region::Continue(la), Region::Continue(lb)) => la == lb,
+        (Region::Throw(ta), Region::Throw(tb)) => {
+            values_match_with_split(ir, *ta, *tb, split, allow_split, 0)
+        }
+        (Region::Return(ra), Region::Return(rb)) => match (ra, rb) {
+            (None, None) => true,
+            (Some(va), Some(vb)) => values_match_with_split(ir, *va, *vb, split, allow_split, 0),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn values_are_negated_match(
+    ir: &MethodIr,
+    a: ValueId,
+    b: ValueId,
+    split: &mut SplitSlotMatch,
+    allow_split: bool,
+) -> bool {
+    match (&ir.val(a).op, &ir.val(b).op) {
+        (
+            ValueOp::Binary {
+                op: oa,
+                lhs: la,
+                rhs: ra,
+            },
+            ValueOp::Binary {
+                op: ob,
+                lhs: lb,
+                rhs: rb,
+            },
+        ) if oa.negate_ordered() == Some(*ob) => {
+            values_match_with_split(ir, *la, *lb, split, allow_split, 0)
+                && values_match_with_split(ir, *ra, *rb, split, allow_split, 0)
+        }
+        (ValueOp::Unary { op: crate::ir::UnaryOp::Not, operand }, _) => {
+            values_match_with_split(ir, *operand, b, split, allow_split, 0)
+        }
+        (_, ValueOp::Unary { op: crate::ir::UnaryOp::Not, operand }) => {
+            values_match_with_split(ir, a, *operand, split, allow_split, 0)
+        }
+        _ => false,
+    }
+}
+
+/// Remove unreachable shadowed catch clauses (any clause following `catch (Throwable)` or
+/// catch-all `None`, or duplicate catch types) after `recover_try_with_resources` and
+/// `recover_simple_finally` have had a chance to inspect them.
+fn dedup_shadowed_catch_clauses(ir: &mut MethodIr, rid: RegionId) -> RegionId {
+    let dedup_list = |catches: Vec<CatchRegion>| -> Vec<CatchRegion> {
+        let mut seen_types: HashSet<String> = HashSet::new();
+        let mut seen_throwable = false;
+        let mut out = Vec::with_capacity(catches.len());
+        for c in catches {
+            if seen_throwable {
+                continue;
+            }
+            let keep = match c.catch_type.as_deref() {
+                None | Some("java/lang/Throwable") => {
+                    seen_throwable = true;
+                    true
+                }
+                Some(t) => seen_types.insert(t.to_string()),
+            };
+            if keep {
+                out.push(c);
+            }
+        }
+        out
+    };
+    match ir.region(rid).clone() {
+        Region::Seq(items) => {
+            let mapped = items
+                .into_iter()
+                .map(|r| dedup_shadowed_catch_clauses(ir, r))
+                .collect();
+            ir.alloc_region(Region::Seq(mapped))
+        }
+        Region::If {
+            cond,
+            then_region,
+            else_region,
+        } => {
+            let t = dedup_shadowed_catch_clauses(ir, then_region);
+            let e = else_region.map(|er| dedup_shadowed_catch_clauses(ir, er));
+            ir.alloc_region(Region::If {
+                cond,
+                then_region: t,
+                else_region: e,
+            })
+        }
+        Region::Loop { label, kind, body } => {
+            let b = dedup_shadowed_catch_clauses(ir, body);
+            ir.alloc_region(Region::Loop {
+                label,
+                kind,
+                body: b,
+            })
+        }
+        Region::Switch {
+            label,
+            selector,
+            mut cases,
+        } => {
+            for c in &mut cases {
+                c.body = dedup_shadowed_catch_clauses(ir, c.body);
+            }
+            ir.alloc_region(Region::Switch {
+                label,
+                selector,
+                cases,
+            })
+        }
+        Region::TryCatch {
+            try_body,
+            catches,
+            finally_body,
+        } => {
+            let tb = dedup_shadowed_catch_clauses(ir, try_body);
+            let mut cs = dedup_list(catches);
+            for c in &mut cs {
+                c.body = dedup_shadowed_catch_clauses(ir, c.body);
+            }
+            let fb = finally_body.map(|f| dedup_shadowed_catch_clauses(ir, f));
+            ir.alloc_region(Region::TryCatch {
+                try_body: tb,
+                catches: cs,
+                finally_body: fb,
+            })
+        }
+        Region::TryWithResources {
+            resources,
+            try_body,
+            catches,
+            finally_body,
+        } => {
+            let tb = dedup_shadowed_catch_clauses(ir, try_body);
+            let mut cs = dedup_list(catches);
+            for c in &mut cs {
+                c.body = dedup_shadowed_catch_clauses(ir, c.body);
+            }
+            let fb = finally_body.map(|f| dedup_shadowed_catch_clauses(ir, f));
+            ir.alloc_region(Region::TryWithResources {
+                resources,
+                try_body: tb,
+                catches: cs,
+                finally_body: fb,
+            })
+        }
+        Region::Synchronized { monitor, body } => {
+            let b = dedup_shadowed_catch_clauses(ir, body);
+            ir.alloc_region(Region::Synchronized { monitor, body: b })
+        }
+        Region::LabeledBlock { label, body } => {
+            let b = dedup_shadowed_catch_clauses(ir, body);
+            ir.alloc_region(Region::LabeledBlock { label, body: b })
+        }
+        _ => rid,
+    }
 }
 
 fn extract_single_stmt_before_rethrow(
@@ -5000,14 +6255,48 @@ fn strip_trailing_putstatic_and_return(
 }
 
 fn values_structurally_equal(ir: &MethodIr, a: ValueId, b: ValueId, depth: usize) -> bool {
+    let mut split = SplitSlotMatch::default();
+    values_match_with_split(ir, a, b, &mut split, false, depth)
+}
+
+fn values_match_with_split(
+    ir: &MethodIr,
+    a: ValueId,
+    b: ValueId,
+    split: &mut SplitSlotMatch,
+    allow_split: bool,
+    depth: usize,
+) -> bool {
     if a == b {
         return true;
     }
-    if depth > 8 {
+    if depth > 10 {
         return false;
     }
     if let (Some(va), Some(vb)) = (val_as_var(ir, a), val_as_var(ir, b)) {
-        return va == vb;
+        if va == vb {
+            return true;
+        }
+        if !allow_split {
+            return false;
+        }
+        let iv = ir.var(va);
+        let ov = ir.var(vb);
+        if matches!(iv.kind, VarKind::Local | VarKind::Temp)
+            && matches!(ov.kind, VarKind::Local | VarKind::Temp)
+            && iv.slot_hint.is_some()
+            && iv.slot_hint == ov.slot_hint
+            && iv.ty == ov.ty
+        {
+            match split.pair {
+                None => {
+                    split.pair = Some((va, vb));
+                    return true;
+                }
+                Some((pa, pb)) => return pa == va && pb == vb,
+            }
+        }
+        return false;
     }
     if ir.val(a).bound_var.is_some() || ir.val(b).bound_var.is_some() {
         return false;
@@ -5017,6 +6306,87 @@ fn values_structurally_equal(ir: &MethodIr, a: ValueId, b: ValueId, depth: usize
             sa == sb && ta == tb
         }
         (ValueOp::Const(la), ValueOp::Const(lb)) => la == lb,
+        (
+            ValueOp::Unary {
+                op: oa,
+                operand: xa,
+            },
+            ValueOp::Unary {
+                op: ob,
+                operand: xb,
+            },
+        ) => oa == ob && values_match_with_split(ir, *xa, *xb, split, allow_split, depth + 1),
+        (
+            ValueOp::Binary {
+                op: oa,
+                lhs: la,
+                rhs: ra,
+            },
+            ValueOp::Binary {
+                op: ob,
+                lhs: lb,
+                rhs: rb,
+            },
+        ) => {
+            if oa == ob {
+                let mut direct = *split;
+                if values_match_with_split(ir, *la, *lb, &mut direct, allow_split, depth + 1)
+                    && values_match_with_split(ir, *ra, *rb, &mut direct, allow_split, depth + 1)
+                {
+                    *split = direct;
+                    return true;
+                }
+            }
+            if oa.swap_operands() == Some(*ob) {
+                let mut swapped = *split;
+                if values_match_with_split(ir, *la, *rb, &mut swapped, allow_split, depth + 1)
+                    && values_match_with_split(ir, *ra, *lb, &mut swapped, allow_split, depth + 1)
+                {
+                    *split = swapped;
+                    return true;
+                }
+            }
+            false
+        }
+        (
+            ValueOp::Cast {
+                operand: xa,
+                to: ta,
+                is_checkcast: ca,
+            },
+            ValueOp::Cast {
+                operand: xb,
+                to: tb,
+                is_checkcast: cb,
+            },
+        ) => {
+            ta == tb
+                && ca == cb
+                && values_match_with_split(ir, *xa, *xb, split, allow_split, depth + 1)
+        }
+        (
+            ValueOp::InstanceOf { operand: xa, ty: ta },
+            ValueOp::InstanceOf { operand: xb, ty: tb },
+        ) => ta == tb && values_match_with_split(ir, *xa, *xb, split, allow_split, depth + 1),
+        (ValueOp::ArrayLength { array: aa }, ValueOp::ArrayLength { array: ab }) => {
+            values_match_with_split(ir, *aa, *ab, split, allow_split, depth + 1)
+        }
+        (
+            ValueOp::ArrayLoad {
+                array: aa,
+                index: ia,
+                elem_type: ea,
+            },
+            ValueOp::ArrayLoad {
+                array: ab,
+                index: ib,
+                elem_type: eb,
+            },
+        ) => {
+            ea == eb
+                && values_match_with_split(ir, *aa, *ab, split, allow_split, depth + 1)
+                && values_match_with_split(ir, *ia, *ib, split, allow_split, depth + 1)
+        }
         (
             ValueOp::GetStatic {
                 owner: oa,
@@ -5042,7 +6412,30 @@ fn values_structurally_equal(ir: &MethodIr, a: ValueId, b: ValueId, depth: usize
                 name: nb,
                 ..
             },
-        ) => oa == ob && na == nb && values_structurally_equal(ir, *obja, *objb, depth + 1),
+        ) => {
+            oa == ob
+                && na == nb
+                && values_match_with_split(ir, *obja, *objb, split, allow_split, depth + 1)
+        }
+        (
+            ValueOp::NewObject {
+                class_name: ca,
+                args: aa,
+                ..
+            },
+            ValueOp::NewObject {
+                class_name: cb,
+                args: ab,
+                ..
+            },
+        ) => {
+            ca == cb
+                && aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(&x, &y)| values_match_with_split(ir, x, y, split, allow_split, depth + 1))
+        }
         (
             ValueOp::Invoke {
                 kind: ka,
@@ -5066,22 +6459,32 @@ fn values_structurally_equal(ir: &MethodIr, a: ValueId, b: ValueId, depth: usize
                 && na == nb
                 && aa.len() == ab.len()
                 && match (ra, rb) {
-                    (Some(x), Some(y)) => values_structurally_equal(ir, *x, *y, depth + 1),
+                    (Some(x), Some(y)) => {
+                        values_match_with_split(ir, *x, *y, split, allow_split, depth + 1)
+                    }
                     (None, None) => true,
                     _ => false,
                 }
                 && aa
                     .iter()
                     .zip(ab.iter())
-                    .all(|(&x, &y)| values_structurally_equal(ir, x, y, depth + 1))
+                    .all(|(&x, &y)| values_match_with_split(ir, x, y, split, allow_split, depth + 1))
         }
         _ => false,
     }
 }
 
-fn stmts_structurally_equal(ir: &MethodIr, a: StmtId, b: StmtId) -> bool {
+fn stmts_match_with_split(
+    ir: &MethodIr,
+    a: StmtId,
+    b: StmtId,
+    split: &mut SplitSlotMatch,
+    allow_split: bool,
+) -> bool {
     match (&ir.stmt(a).stmt, &ir.stmt(b).stmt) {
-        (Stmt::Eval(va), Stmt::Eval(vb)) => values_structurally_equal(ir, *va, *vb, 0),
+        (Stmt::Eval(va), Stmt::Eval(vb)) => {
+            values_match_with_split(ir, *va, *vb, split, allow_split, 0)
+        }
         (
             Stmt::PutStatic {
                 owner: oa,
@@ -5095,7 +6498,7 @@ fn stmts_structurally_equal(ir: &MethodIr, a: StmtId, b: StmtId) -> bool {
                 value: vb,
                 ..
             },
-        ) => oa == ob && na == nb && values_structurally_equal(ir, *va, *vb, 0),
+        ) => oa == ob && na == nb && values_match_with_split(ir, *va, *vb, split, allow_split, 0),
         (
             Stmt::PutField {
                 object: obja,
@@ -5114,11 +6517,26 @@ fn stmts_structurally_equal(ir: &MethodIr, a: StmtId, b: StmtId) -> bool {
         ) => {
             oa == ob
                 && na == nb
-                && values_structurally_equal(ir, *obja, *objb, 0)
-                && values_structurally_equal(ir, *va, *vb, 0)
+                && values_match_with_split(ir, *obja, *objb, split, allow_split, 0)
+                && values_match_with_split(ir, *va, *vb, split, allow_split, 0)
         }
         (Stmt::AssignVar { var: va, value: ea }, Stmt::AssignVar { var: vb, value: eb }) => {
-            va == vb && values_structurally_equal(ir, *ea, *eb, 0)
+            va == vb && values_match_with_split(ir, *ea, *eb, split, allow_split, 0)
+        }
+        (
+            Stmt::CompoundAssign {
+                var: va,
+                op: oa,
+                rhs: ra,
+            },
+            Stmt::CompoundAssign {
+                var: vb,
+                op: ob,
+                rhs: rb,
+            },
+        ) => va == vb && oa == ob && values_match_with_split(ir, *ra, *rb, split, allow_split, 0),
+        (Stmt::IncDec { var: va, delta: da }, Stmt::IncDec { var: vb, delta: db }) => {
+            va == vb && da == db
         }
         (
             Stmt::ArrayStore {
@@ -5134,9 +6552,13 @@ fn stmts_structurally_equal(ir: &MethodIr, a: StmtId, b: StmtId) -> bool {
                 ..
             },
         ) => {
-            values_structurally_equal(ir, *aa, *ab, 0)
-                && values_structurally_equal(ir, *ia, *ib, 0)
-                && values_structurally_equal(ir, *va, *vb, 0)
+            values_match_with_split(ir, *aa, *ab, split, allow_split, 0)
+                && values_match_with_split(ir, *ia, *ib, split, allow_split, 0)
+                && values_match_with_split(ir, *va, *vb, split, allow_split, 0)
+        }
+        (Stmt::MonitorEnter(va), Stmt::MonitorEnter(vb))
+        | (Stmt::MonitorExit(va), Stmt::MonitorExit(vb)) => {
+            values_match_with_split(ir, *va, *vb, split, allow_split, 0)
         }
         _ => false,
     }
@@ -5612,6 +7034,115 @@ mod tests {
         };
         assert!(matches!(ir.region(*body), Region::Switch { .. }));
         let _ = BinOp::Add;
+    }
+
+    #[test]
+    fn irreducible_cfg_with_try_catch_uses_exception_aware_state_machine() {
+        let mut ir = MethodIr::new(
+            "IrredTry".to_string(),
+            Some("java/lang/Object".to_string()),
+            "run".to_string(),
+            true,
+            vec![JType::Boolean],
+            JType::Int,
+            1,
+        );
+        let pvar = ir.alloc_var("p0".to_string(), JType::Boolean, VarKind::Param, Some(0), false);
+        ir.param_vars.push(pvar);
+        let cond = ir.alloc_value(JType::Boolean, ValueOp::Var(pvar), Some(0));
+        let one = ir.alloc_value(JType::Int, ValueOp::Const(Literal::Int(1)), Some(10));
+        let neg_one = ir.alloc_value(JType::Int, ValueOp::Const(Literal::Int(-1)), Some(20));
+
+        let b0 = ir.alloc_block(0, 4);
+        let b1 = ir.alloc_block(4, 8);
+        let b2 = ir.alloc_block(8, 12);
+        let b3 = ir.alloc_block(12, 16);
+        let bh = ir.alloc_block(16, 20);
+        ir.entry = b0;
+        ir.block_mut(b0).terminator = Terminator::CondBranch {
+            cond,
+            true_bb: b1,
+            false_bb: b2,
+        };
+        ir.block_mut(b1).terminator = Terminator::Goto(b2);
+        ir.block_mut(b2).terminator = Terminator::CondBranch {
+            cond,
+            true_bb: b1,
+            false_bb: b3,
+        };
+        ir.block_mut(b3).terminator = Terminator::Return(Some(one));
+        ir.block_mut(bh).is_handler_entry = true;
+        ir.block_mut(bh).terminator = Terminator::Return(Some(neg_one));
+        ir.exception_handlers.push(crate::ir::ExceptionHandlerIr {
+            start_pc: 4,
+            end_pc: 12,
+            handler_block: bh,
+            catch_type: Some("java/lang/RuntimeException".to_string()),
+            try_blocks: vec![b1, b2],
+        });
+        rebuild_cfg_edges(&mut ir.blocks);
+
+        structure_cfg(&mut ir);
+        assert!(ir.structure_error.is_none());
+        let root = ir.root_region.expect("root region");
+        let Region::Seq(items) = ir.region(root) else {
+            panic!("expected Seq state machine");
+        };
+        let Region::Loop {
+            kind: LoopKind::Infinite,
+            body,
+            ..
+        } = ir.region(items[1])
+        else {
+            panic!("expected infinite loop");
+        };
+        let Region::Switch { cases, .. } = ir.region(*body) else {
+            panic!("expected switch dispatcher");
+        };
+        let has_try_case = cases
+            .iter()
+            .any(|c| matches!(ir.region(c.body), Region::TryCatch { .. }));
+        assert!(has_try_case, "expected protected state-machine cases to wrap in TryCatch");
+    }
+
+    #[test]
+    fn irreducible_constructor_fails_closed_instead_of_truncating() {
+        let mut ir = MethodIr::new(
+            "IrredCtor".to_string(),
+            Some("java/lang/Object".to_string()),
+            "<init>".to_string(),
+            false,
+            vec![JType::Boolean],
+            JType::Void,
+            2,
+        );
+        let pvar = ir.alloc_var("p0".to_string(), JType::Boolean, VarKind::Param, Some(1), false);
+        ir.param_vars.push(pvar);
+        let cond = ir.alloc_value(JType::Boolean, ValueOp::Var(pvar), Some(0));
+        let b0 = ir.alloc_block(0, 4);
+        let b1 = ir.alloc_block(4, 8);
+        let b2 = ir.alloc_block(8, 12);
+        let b3 = ir.alloc_block(12, 16);
+        ir.entry = b0;
+        ir.block_mut(b0).terminator = Terminator::CondBranch {
+            cond,
+            true_bb: b1,
+            false_bb: b2,
+        };
+        ir.block_mut(b1).terminator = Terminator::Goto(b2);
+        ir.block_mut(b2).terminator = Terminator::CondBranch {
+            cond,
+            true_bb: b1,
+            false_bb: b3,
+        };
+        ir.block_mut(b3).terminator = Terminator::Return(None);
+        rebuild_cfg_edges(&mut ir.blocks);
+
+        structure_cfg(&mut ir);
+        assert!(
+            ir.structure_error.is_some(),
+            "expected irreducible constructor CFG to fail closed"
+        );
     }
 }
 

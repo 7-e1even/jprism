@@ -2669,6 +2669,32 @@ impl<'a, 'b> BlockLiftCtx<'a, 'b> {
                     .synthetic_methods
                     .contains(&(impl_name.to_string(), impl_desc.to_string()));
 
+            let mut is_serializable = false;
+            let mut marker_interfaces = Vec::new();
+            if bsm_name == "altMetafactory" && bsm.arguments.len() >= 4 {
+                if let Ok(CpEntry::Integer(flags)) = cp.get(bsm.arguments[3]) {
+                    is_serializable = (*flags & 1) != 0; // FLAG_SERIALIZABLE
+                    if (*flags & 2) != 0 {
+                        // FLAG_MARKERS: followed by markerCount and marker Class entries
+                        if let Some(&cnt_idx) = bsm.arguments.get(4) {
+                            if let Ok(CpEntry::Integer(cnt)) = cp.get(cnt_idx) {
+                                let count = (*cnt).clamp(0, 64) as usize;
+                                for &m_idx in bsm.arguments.iter().skip(5).take(count) {
+                                    if let Ok(CpEntry::Class { name_index }) = cp.get(m_idx) {
+                                        if let Ok(name) = cp.get_str(*name_index) {
+                                            let owned = name.into_owned();
+                                            if !marker_interfaces.contains(&owned) {
+                                                marker_interfaces.push(owned);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             return Some(ResolvedIndy::Lambda {
                 interface_method_name: indy_name.to_string(),
                 sam_params: inst_md.params,
@@ -2678,6 +2704,8 @@ impl<'a, 'b> BlockLiftCtx<'a, 'b> {
                 impl_name: impl_name.into_owned(),
                 impl_descriptor: impl_desc.into_owned(),
                 is_same_class_synthetic,
+                is_serializable,
+                marker_interfaces,
             });
         }
 
