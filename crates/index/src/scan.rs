@@ -166,6 +166,12 @@ impl IndexBuilder {
         let start_source_idx = self.sources.len();
         let mut loose_dirs: Vec<(u32, Vec<(String, PathBuf)>)> = Vec::new();
         let mut archive_sources: Vec<(u32, DiscoveredSource)> = Vec::new();
+        let mut seen_archives: HashSet<PathBuf> = self
+            .sources
+            .iter()
+            .filter(|s| s.kind != SourceKind::Directory)
+            .map(|s| s.path.clone())
+            .collect();
 
         for p in paths {
             if p.is_dir() {
@@ -180,6 +186,9 @@ impl IndexBuilder {
                     &mut self.skipped_files,
                 )?;
                 for arch in dir_archives {
+                    if !seen_archives.insert(arch.path.clone()) {
+                        continue;
+                    }
                     let sid = self.sources.len() as u32;
                     self.sources.push(arch.clone());
                     archive_sources.push((sid, arch));
@@ -198,6 +207,9 @@ impl IndexBuilder {
                 let abs = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
                 let file_size = fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
                 if kind == InputKind::Class {
+                    if !seen_archives.insert(abs.clone()) {
+                        continue;
+                    }
                     let sid = self.sources.len() as u32;
                     let file_name = abs
                         .file_name()
@@ -211,6 +223,9 @@ impl IndexBuilder {
                     });
                     loose_dirs.push((sid, vec![(file_name, abs)]));
                 } else if is_indexable_archive(kind) {
+                    if !seen_archives.insert(abs.clone()) {
+                        continue;
+                    }
                     if !file_has_valid_magic(&abs, kind) {
                         self.skipped_files.push((
                             abs.display().to_string(),

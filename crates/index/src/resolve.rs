@@ -418,13 +418,18 @@ pub fn resolve_method(index: &Index, raw: &str) -> ResolveMethodResult {
         return ResolveMethodResult::NotFound;
     }
 
-    // Same `(owner, name)` overloads auto-group into `Matched`!
+    // Same `(owner, name)` overloads — or an explicit method wildcard on a single owner class
+    // (e.g. `JAXRSUtils#*Path*`) — auto-group into `Matched`!
+    let has_glob = method_name.contains('*') || method_name.contains('?');
     let first = index.method(candidates[0]);
-    let same_owner_and_name = candidates.iter().all(|&mid| {
-        let m = index.method(mid);
-        m.owner == first.owner && m.name == first.name
-    });
-    if same_owner_and_name {
+    let same_owner = candidates
+        .iter()
+        .all(|&mid| index.method(mid).owner == first.owner);
+    let same_owner_and_name = same_owner
+        && candidates
+            .iter()
+            .all(|&mid| index.method(mid).name == first.name);
+    if same_owner_and_name || (has_glob && same_owner) {
         ResolveMethodResult::Matched(candidates)
     } else {
         ResolveMethodResult::Ambiguous(candidates)
@@ -439,14 +444,19 @@ fn collect_matching_methods_on_class(
     out: &mut Vec<MethodId>,
 ) {
     let simple_owner = simple_class_name(index.class_name(cid));
-    let want_ctor = method_name == "new" || method_name == simple_owner;
-    let want_clinit = method_name == "static" || method_name == "clinit";
+    let has_glob = method_name.contains('*') || method_name.contains('?');
+    let want_ctor = !has_glob && (method_name == "new" || method_name == simple_owner);
+    let want_clinit = !has_glob && (method_name == "static" || method_name == "clinit");
     for &mid in index.class_methods.slice(cid.0) {
         let m = index.method(mid);
         let mname = index.str(m.name);
-        let name_ok = mname == method_name
-            || (want_ctor && mname == "<init>")
-            || (want_clinit && mname == "<clinit>");
+        let name_ok = if has_glob {
+            glob_match(method_name, mname, true)
+        } else {
+            mname == method_name
+                || (want_ctor && mname == "<init>")
+                || (want_clinit && mname == "<clinit>")
+        };
         if name_ok && matches_param_spec(index.str(m.desc), param_spec) {
             out.push(mid);
         }

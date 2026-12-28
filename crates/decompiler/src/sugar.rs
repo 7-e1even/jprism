@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::cfg::rebuild_cfg_edges;
+use crate::cfg::{compute_dominators, dominates, rebuild_cfg_edges};
 use crate::descriptor::JType;
 use crate::ir::{
     BinOp, BlockId, ConcatTemplatePart, InvokeKind, Literal, MethodIr, ResolvedIndy, Stmt, StmtId,
@@ -1099,6 +1099,207 @@ fn dessa_and_inline(ir: &mut MethodIr) {
             ir.alloc_var(name, ty, VarKind::Local, Some(*slot), has_dbg)
         });
         phi_to_shared_var.insert(*phi_id, var);
+    }
+
+    // Also coalesce direct single-use normal Phi chains (`b_c -> b_p` where `p_c`'s ONLY use
+    // in the entire IR is as direct edge input `(b_c, p_c)` of `p_p` for the same local slot
+    // and identical type, and `b_p` does not dominate `b_c` or its predecessors).
+    // This eliminates `foo_1, foo_2, ..., foo_5` variable explosions across nested `if-else` merges
+    // while remaining 100% interference-free (zero live-range overlap on distinct edges).
+    {
+        let idom = compute_dominators(&ir.blocks, ir.entry, false);
+        let idom_ex = compute_dominators(&ir.blocks, ir.entry, true);
+        let mut phi_block: HashMap<ValueId, BlockId> = HashMap::new();
+        for (bi, bb) in ir.blocks.iter().enumerate() {
+            if bb.ex_preds.is_empty() {
+                for &pid in &bb.phis {
+                    if !phi_to_shared_var.contains_key(&pid) {
+                        phi_block.insert(pid, BlockId(bi as u32));
+                    }
+                }
+            }
+        }
+        let mut non_phi_uses: HashMap<ValueId, usize> = HashMap::new();
+        let mut phi_uses: HashMap<ValueId, Vec<(ValueId, BlockId)>> = HashMap::new();
+        for (bi, bb) in ir.blocks.iter().enumerate() {
+            let ex_set: HashSet<BlockId> = bb.ex_preds.iter().copied().collect();
+            for &pid in &bb.phis {
+                if let ValueOp::Phi { inputs, .. } = &ir.val(pid).op {
+                    for &(pred, inp) in inputs {
+                        if inp == pid {
+                            continue;
+                        }
+                        if bb.preds.contains(&pred) {
+                            phi_uses.entry(inp).or_default().push((pid, pred));
+                        } else if ex_set.contains(&pred) {
+                            let is_try_entry = pred == ir.entry
+                                || ir.block(pred).preds.iter().any(|p| !ex_set.contains(p));
+                            if is_try_entry {
+                                *non_phi_uses.entry(inp).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = bi;
+        }
+        for v in &ir.values {
+            if !matches!(v.op, ValueOp::Phi { .. }) {
+                for op in MethodIr::value_operands(&v.op) {
+                    *non_phi_uses.entry(op).or_insert(0) += 1;
+                }
+            }
+        }
+        for bb in &ir.blocks {
+            for &sid in &bb.stmts {
+                match &ir.stmt(sid).stmt {
+                    Stmt::Eval(v)
+                    | Stmt::StoreSlot { value: v, .. }
+                    | Stmt::AssignVar { value: v, .. }
+                    | Stmt::CompoundAssign { rhs: v, .. }
+                    | Stmt::PutStatic { value: v, .. }
+                    | Stmt::MonitorEnter(v)
+                    | Stmt::MonitorExit(v) => {
+                        *non_phi_uses.entry(*v).or_insert(0) += 1;
+                    }
+                    Stmt::PutField { object, value, .. } => {
+                        *non_phi_uses.entry(*object).or_insert(0) += 1;
+                        *non_phi_uses.entry(*value).or_insert(0) += 1;
+                    }
+                    Stmt::ArrayStore {
+                        array,
+                        index,
+                        value,
+                        ..
+                    } => {
+                        *non_phi_uses.entry(*array).or_insert(0) += 1;
+                        *non_phi_uses.entry(*index).or_insert(0) += 1;
+                        *non_phi_uses.entry(*value).or_insert(0) += 1;
+                    }
+                    Stmt::SuperOrThisInit { args, .. } => {
+                        for &a in args {
+                            *non_phi_uses.entry(a).or_insert(0) += 1;
+                        }
+                    }
+                    Stmt::IncDec { .. } | Stmt::Nop => {}
+                }
+            }
+        }
+        for bb in &ir.blocks {
+            match &bb.terminator {
+                Terminator::CondBranch { cond, .. } => {
+                    *non_phi_uses.entry(*cond).or_insert(0) += 1;
+                }
+                Terminator::Switch { selector, .. } => {
+                    *non_phi_uses.entry(*selector).or_insert(0) += 1;
+                }
+                Terminator::Return(Some(v)) | Terminator::Throw(v) => {
+                    *non_phi_uses.entry(*v).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+
+        // Map `p_child -> p_parent` for every safe direct-edge coalescing link.
+        let mut chain_parent: HashMap<ValueId, ValueId> = HashMap::new();
+        for (&p_c, &b_c) in &phi_block {
+            if non_phi_uses.get(&p_c).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            let Some(uses) = phi_uses.get(&p_c) else {
+                continue;
+            };
+            if uses.is_empty() {
+                continue;
+            }
+            let p_p = uses[0].0;
+            if !uses.iter().all(|&(cons, pred)| cons == p_p && pred == b_c) {
+                continue;
+            }
+            let Some(&b_p) = phi_block.get(&p_p) else {
+                continue;
+            };
+            if b_p == b_c {
+                continue;
+            }
+            let (slot_c, slot_p) = match (&ir.val(p_c).op, &ir.val(p_p).op) {
+                (
+                    ValueOp::Phi { slot_hint: Some(sc), .. },
+                    ValueOp::Phi { slot_hint: Some(sp), .. },
+                ) if sc == sp => (*sc, *sp),
+                _ => continue,
+            };
+            let _ = (slot_c, slot_p);
+            if ir.val(p_c).ty != ir.val(p_p).ty {
+                continue;
+            }
+            let dom_table = if idom.get(b_p.index()).copied().flatten().is_some() {
+                idom.as_slice()
+            } else {
+                idom_ex.as_slice()
+            };
+            if dominates(dom_table, b_p, b_c)
+                || ir.block(b_c).preds.iter().any(|&pr| dominates(dom_table, b_p, pr))
+            {
+                continue;
+            }
+            chain_parent.insert(p_c, p_p);
+        }
+
+        // Resolve chain roots safely (cycle-guarded) and bind each coalesced group to one VarId.
+        let mut root_vars: HashMap<ValueId, VarId> = HashMap::new();
+        let mut child_ids: Vec<ValueId> = chain_parent.keys().copied().collect();
+        child_ids.sort_by_key(|v| v.0);
+        for p_c in child_ids {
+            let mut cur = p_c;
+            let mut hops = 0usize;
+            let mut chain = vec![p_c];
+            while let Some(&next) = chain_parent.get(&cur) {
+                if chain.contains(&next) || hops > 64 {
+                    chain.clear();
+                    break;
+                }
+                chain.push(next);
+                cur = next;
+                hops += 1;
+            }
+            if chain.len() < 2 {
+                continue;
+            }
+            let root_phi = cur;
+            let b_top = phi_block[&root_phi];
+            let dom_table = if idom.get(b_top.index()).copied().flatten().is_some() {
+                idom.as_slice()
+            } else {
+                idom_ex.as_slice()
+            };
+            // Ensure root block does not dominate any member in the coalesced chain.
+            if chain[..chain.len() - 1].iter().any(|p| {
+                let bm = phi_block[p];
+                dominates(dom_table, b_top, bm)
+                    || ir.block(bm).preds.iter().any(|&pr| dominates(dom_table, b_top, pr))
+            }) {
+                continue;
+            }
+            let var = *root_vars.entry(root_phi).or_insert_with(|| {
+                let slot_hint = match ir.val(root_phi).op {
+                    ValueOp::Phi { slot_hint, .. } => slot_hint,
+                    _ => None,
+                };
+                let dbg = find_debug_name(ir, slot_hint, ir.val(root_phi).pc);
+                let has_dbg = dbg.is_some();
+                let name = dbg.unwrap_or_else(|| {
+                    let n = format!("v{next_local_idx}");
+                    next_local_idx += 1;
+                    n
+                });
+                let ty = ir.val(root_phi).ty.clone();
+                ir.alloc_var(name, ty, VarKind::Local, slot_hint, has_dbg)
+            });
+            for pid in chain {
+                phi_to_shared_var.insert(pid, var);
+            }
+        }
     }
 
     for bi in 0..ir.blocks.len() {

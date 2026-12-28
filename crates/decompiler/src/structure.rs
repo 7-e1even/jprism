@@ -2,10 +2,10 @@
 //! (`if/else`, `while`, `do-while`, `for`, `switch`, `try-catch`, `synchronized`, labeled breaks,
 //! plus a state-machine fallback for irreducible CFGs).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::cfg::{
-    compute_dominators, compute_post_dominators, detect_natural_loops, NaturalLoop,
+    compute_dominators, compute_post_dominators, detect_natural_loops, dominates, NaturalLoop,
 };
 use crate::descriptor::JType;
 use crate::ir::{
@@ -49,6 +49,7 @@ pub fn structure_cfg(ir: &mut MethodIr) {
     }
 
     let idom = compute_dominators(&ir.blocks, ir.entry, false);
+    let idom_ex = compute_dominators(&ir.blocks, ir.entry, true);
     let ipdom = compute_post_dominators(&ir.blocks);
     let (loops, reducible) = detect_natural_loops(&ir.blocks, ir.entry, &idom);
     let try_groups = build_try_groups(ir);
@@ -57,8 +58,11 @@ pub fn structure_cfg(ir: &mut MethodIr) {
         build_state_machine_region(ir)
     } else {
         let max_steps = (ir.blocks.len().max(16)) * 64;
+        let num_blocks = ir.blocks.len();
         let mut ctx = Structurer {
             ir,
+            idom: &idom,
+            idom_ex: &idom_ex,
             ipdom: &ipdom,
             loops: &loops,
             try_groups: &try_groups,
@@ -66,16 +70,20 @@ pub fn structure_cfg(ir: &mut MethodIr) {
             active_loops: HashSet::new(),
             break_stack: Vec::new(),
             continue_stack: Vec::new(),
+            visited_blocks: vec![false; num_blocks],
             next_label: 0,
             used_labels: HashSet::new(),
             steps: 0,
             max_steps,
+            recursion_depth: 0,
             bailed_out: false,
         };
         let stop = HashSet::new();
         let r = ctx.structure_from(ctx.ir.entry, &stop, None);
-        let bailed = ctx.bailed_out;
         let used_labels = ctx.used_labels;
+        let visited_blocks = ctx.visited_blocks;
+        let bailed = ctx.bailed_out
+            || has_unvisited_normal_reachable(&ir.blocks, ir.entry, &visited_blocks);
 
         if bailed {
             if !ir.is_constructor {
@@ -314,6 +322,8 @@ fn build_try_groups(ir: &MethodIr) -> Vec<TryGroup> {
 
 struct Structurer<'a> {
     ir: &'a mut MethodIr,
+    idom: &'a [Option<BlockId>],
+    idom_ex: &'a [Option<BlockId>],
     ipdom: &'a [Option<BlockId>],
     loops: &'a BTreeMap<BlockId, NaturalLoop>,
     try_groups: &'a [TryGroup],
@@ -321,10 +331,12 @@ struct Structurer<'a> {
     active_loops: HashSet<BlockId>,
     break_stack: Vec<BreakTarget>,
     continue_stack: Vec<ContinueTarget>,
+    visited_blocks: Vec<bool>,
     next_label: u32,
     used_labels: HashSet<u32>,
     steps: usize,
     max_steps: usize,
+    recursion_depth: usize,
     bailed_out: bool,
 }
 
@@ -454,8 +466,14 @@ impl<'a> Structurer<'a> {
         &mut self,
         mut curr: BlockId,
         stop: &HashSet<BlockId>,
-        scope_blocks: Option<&BTreeSet<BlockId>>,
+        mut scope_blocks: Option<&BTreeSet<BlockId>>,
     ) -> RegionId {
+        const MAX_STRUCT_DEPTH: usize = 192;
+        if self.recursion_depth >= MAX_STRUCT_DEPTH {
+            self.bailed_out = true;
+            return self.ir.alloc_region(Region::Empty);
+        }
+        self.recursion_depth += 1;
         let mut seq: Vec<RegionId> = Vec::new();
         let mut visited_linear: HashSet<BlockId> = HashSet::new();
 
@@ -465,7 +483,12 @@ impl<'a> Structurer<'a> {
             }
             if let Some(allowed) = scope_blocks {
                 if !allowed.contains(&curr) {
-                    break;
+                    // Target exited the current try/loop scope without hitting `stop`,
+                    // `continue_stack`, or `break_stack` (e.g., a loop-exit trampoline,
+                    // early `return`/`throw` outside `NaturalLoop.body`, or inlined
+                    // early-return `finally` block outside `try_blocks`): clear
+                    // `scope_blocks` and emit it cleanly instead of silently dropping it.
+                    scope_blocks = None;
                 }
             }
             self.steps += 1;
@@ -496,7 +519,7 @@ impl<'a> Structurer<'a> {
                         self.structure_try_group(tg_idx, curr, stop, scope_blocks);
                     seq.push(try_region);
                     match next_opt {
-                        Some(next_b) if !stop.contains(&next_b) => {
+                        Some(next_b) => {
                             if let Some(cont_r) = self.match_continue(next_b) {
                                 seq.push(cont_r);
                                 break;
@@ -505,10 +528,13 @@ impl<'a> Structurer<'a> {
                                 seq.push(brk_r);
                                 break;
                             }
+                            if stop.contains(&next_b) {
+                                break;
+                            }
                             curr = next_b;
                             continue;
                         }
-                        _ => break,
+                        None => break,
                     }
                 }
             }
@@ -518,7 +544,7 @@ impl<'a> Structurer<'a> {
                 let (loop_region, next_opt) = self.structure_loop(curr, stop, scope_blocks);
                 seq.push(loop_region);
                 match next_opt {
-                    Some(next_b) if !stop.contains(&next_b) => {
+                    Some(next_b) => {
                         if let Some(cont_r) = self.match_continue(next_b) {
                             seq.push(cont_r);
                             break;
@@ -527,10 +553,13 @@ impl<'a> Structurer<'a> {
                             seq.push(brk_r);
                             break;
                         }
+                        if stop.contains(&next_b) {
+                            break;
+                        }
                         curr = next_b;
                         continue;
                     }
-                    _ => break,
+                    None => break,
                 }
             }
 
@@ -545,6 +574,7 @@ impl<'a> Structurer<'a> {
             }
 
             // 3. Emit `curr`'s straight-line statements.
+            self.visited_blocks[curr.index()] = true;
             let stmts = self.live_block_stmts(curr);
             if !stmts.is_empty() {
                 seq.push(self.ir.alloc_region(Region::Block { stmts }));
@@ -579,11 +609,7 @@ impl<'a> Structurer<'a> {
                     }
                     if let Some(allowed) = scope_blocks {
                         if !allowed.contains(&target) {
-                            // Target exits the current try/loop scope without hitting `stop`/break/continue
-                            // (e.g. an inlined early-return `finally` block): emit it cleanly!
-                            let next_r = self.structure_from(target, stop, None);
-                            seq.push(next_r);
-                            break;
+                            scope_blocks = None;
                         }
                     }
                     curr = target;
@@ -597,7 +623,7 @@ impl<'a> Structurer<'a> {
                         self.structure_branch(curr, cond, true_bb, false_bb, stop, scope_blocks);
                     seq.push(if_region);
                     match next_opt {
-                        Some(next_b) if !stop.contains(&next_b) => {
+                        Some(next_b) => {
                             if let Some(cont_r) = self.match_continue(next_b) {
                                 seq.push(cont_r);
                                 break;
@@ -606,9 +632,12 @@ impl<'a> Structurer<'a> {
                                 seq.push(brk_r);
                                 break;
                             }
+                            if stop.contains(&next_b) {
+                                break;
+                            }
                             curr = next_b;
                         }
-                        _ => break,
+                        None => break,
                     }
                 }
                 Terminator::Switch {
@@ -620,7 +649,7 @@ impl<'a> Structurer<'a> {
                         self.structure_switch(curr, selector, cases, default_bb, stop, scope_blocks);
                     seq.push(sw_region);
                     match next_opt {
-                        Some(next_b) if !stop.contains(&next_b) => {
+                        Some(next_b) => {
                             if let Some(cont_r) = self.match_continue(next_b) {
                                 seq.push(cont_r);
                                 break;
@@ -629,14 +658,18 @@ impl<'a> Structurer<'a> {
                                 seq.push(brk_r);
                                 break;
                             }
+                            if stop.contains(&next_b) {
+                                break;
+                            }
                             curr = next_b;
                         }
-                        _ => break,
+                        None => break,
                     }
                 }
             }
         }
 
+        self.recursion_depth -= 1;
         self.make_seq(seq)
     }
 
@@ -736,18 +769,24 @@ impl<'a> Structurer<'a> {
         };
 
         let mut try_exits: Vec<BlockId> = Vec::new();
+        let mut out_of_scope_try_exits: Vec<BlockId> = Vec::new();
         for &tb in &tg.try_blocks {
             for &s in &self.ir.block(tb).succs {
                 if !tg.try_blocks.contains(&s)
                     && !handler_entries.contains(&s)
                     && !is_outer_control(s)
-                    && scope_blocks.map_or(true, |a| a.contains(&s))
-                    && !try_exits.contains(&s)
                 {
-                    try_exits.push(s);
+                    if scope_blocks.map_or(true, |a| a.contains(&s)) {
+                        if !try_exits.contains(&s) {
+                            try_exits.push(s);
+                        }
+                    } else if !out_of_scope_try_exits.contains(&s) {
+                        out_of_scope_try_exits.push(s);
+                    }
                 }
             }
         }
+        out_of_scope_try_exits.sort_by_key(|&b| self.ir.block(b).start_pc);
 
         // Also check post-handler merge points reachable from DISTINCT catch handler blocks
         // (deduplicating handlers that share the same handler_block, e.g. multi-catch `IOException | ClassNotFoundException`).
@@ -832,7 +871,16 @@ impl<'a> Structurer<'a> {
                     None
                 }
             })
-            .or_else(|| try_exits.first().copied());
+            .or_else(|| try_exits.first().copied())
+            .or_else(|| {
+                // If an inner `try/catch` inside a loop exits to a common post-try block outside
+                // `NaturalLoop.body` (e.g. `try { ... } catch { ... } return riskyPost();`), keep
+                // that shared exit OUTSIDE the `try` so exceptions thrown by it aren't wrongly caught!
+                out_of_scope_try_exits
+                    .iter()
+                    .copied()
+                    .find(|b| handler_reachable_counts.contains_key(b))
+            });
 
         let mut try_stop = outer_stop.clone();
         if let Some(f) = follow {
@@ -926,6 +974,81 @@ impl<'a> Structurer<'a> {
         (reaches_target, can_exit_without_target)
     }
 
+    /// Returns true iff every CFG path starting at `start` terminates within a small acyclic
+    /// tail via `return`/`throw`/`unreachable`, `break_target`, or an enclosing active
+    /// `break_stack`/`continue_stack` target — WITHOUT ever reaching `outer_stop` or entering
+    /// any loop or cycle. Such exit tails are safe and clean to emit inline inside a loop body
+    /// (e.g., `return x;`, `throw e;`, or a loop-exit trampoline `pos_1 = pos_2; goto loop_exit;`).
+    fn loop_exit_tail_always_terminates(
+        &self,
+        start: BlockId,
+        break_target: Option<BlockId>,
+        outer_stop: &HashSet<BlockId>,
+    ) -> bool {
+        // 3-color DFS: 0 = unvisited, 1 = on stack (cycle!), 2 = verified safe.
+        let mut color: HashMap<BlockId, u8> = HashMap::new();
+        let mut stack: Vec<(BlockId, bool)> = vec![(start, false)];
+        let mut steps = 0usize;
+
+        while let Some((u, exiting)) = stack.pop() {
+            if exiting {
+                color.insert(u, 2);
+                continue;
+            }
+            if Some(u) == break_target {
+                continue;
+            }
+            if self.continue_stack.iter().any(|c| c.header == u)
+                || self.break_stack.iter().any(|bk| bk.target == u)
+            {
+                continue;
+            }
+            if outer_stop.contains(&u) {
+                return false;
+            }
+            if self.loops.contains_key(&u) {
+                return false;
+            }
+            match color.get(&u).copied().unwrap_or(0) {
+                2 => continue,
+                1 => return false, // cycle without loop header
+                _ => {}
+            }
+            steps += 1;
+            if steps > 32 {
+                return false;
+            }
+            color.insert(u, 1);
+            stack.push((u, true));
+            match &self.ir.block(u).terminator {
+                Terminator::Return(_) | Terminator::Throw(_) | Terminator::Unreachable => {}
+                Terminator::Goto(t) => stack.push((*t, false)),
+                Terminator::CondBranch {
+                    true_bb, false_bb, ..
+                } => {
+                    stack.push((*true_bb, false));
+                    stack.push((*false_bb, false));
+                }
+                Terminator::Switch {
+                    cases, default_bb, ..
+                } => {
+                    stack.push((*default_bb, false));
+                    for &(_, t) in cases {
+                        stack.push((t, false));
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn is_direct_return_or_throw(&self, b: BlockId) -> bool {
+        matches!(
+            self.ir.block(b).terminator,
+            Terminator::Return(_) | Terminator::Throw(_) | Terminator::Unreachable
+        )
+    }
+
     fn structure_loop(
         &mut self,
         header: BlockId,
@@ -949,18 +1072,18 @@ impl<'a> Structurer<'a> {
             }
         }
 
-        let is_outer_target = |b: BlockId| -> bool {
-            outer_stop.contains(&b)
-                || self.continue_stack.iter().any(|c| c.header == b)
+        let is_enclosing_control = |b: BlockId| -> bool {
+            self.continue_stack.iter().any(|c| c.header == b)
                 || self.break_stack.iter().any(|bk| bk.target == b)
         };
+        let is_outer_target = |b: BlockId| -> bool {
+            outer_stop.contains(&b) || is_enclosing_control(b)
+        };
 
-        // Pick primary exit:
-        // 1. Prefer `ipdom[header]` if it's an exit and not an outer target;
-        // 2. Else prefer a direct exit from `header` itself (the natural `while (cond)` exit!),
-        //    so an early `return` inside the loop body never steals `loop_exit`;
-        // 3. Else prefer an exit that does NOT solely return/throw (or placed after max loop pc);
-        // 4. Else earliest candidate exit by start_pc.
+        // Partition loop exits into:
+        //  - in-scope normal exits,
+        //  - out-of-scope normal exits (e.g. early-return / finally tail after a loop inside an outer loop/try),
+        //  - exits directly targeting `outer_stop`.
         let mut candidate_exits: Vec<BlockId> = exits
             .iter()
             .copied()
@@ -968,61 +1091,110 @@ impl<'a> Structurer<'a> {
             .collect();
         candidate_exits.sort_by_key(|&b| self.ir.block(b).start_pc);
 
+        let mut out_of_scope_exits: Vec<BlockId> = exits
+            .iter()
+            .copied()
+            .filter(|&e| !is_outer_target(e) && !scope_blocks.map_or(true, |a| a.contains(&e)))
+            .collect();
+        out_of_scope_exits.sort_by_key(|&b| self.ir.block(b).start_pc);
+
+        let mut stop_exits: Vec<BlockId> = exits
+            .iter()
+            .copied()
+            .filter(|&e| !is_enclosing_control(e) && outer_stop.contains(&e))
+            .collect();
+        stop_exits.sort_by_key(|&b| self.ir.block(b).start_pc);
+
         let header_succs = self.ir.block(header).succs.clone();
+        let mut latch_succs: Vec<BlockId> = Vec::new();
+        for &latch in &nat.latches {
+            if loop_body_set.contains(&latch) {
+                for &s in &self.ir.block(latch).succs {
+                    if !loop_body_set.contains(&s) && !latch_succs.contains(&s) {
+                        latch_succs.push(s);
+                    }
+                }
+            }
+        }
         let max_loop_pc = loop_body_set
             .iter()
             .map(|&b| self.ir.block(b).start_pc)
             .max()
             .unwrap_or(0);
+        let ipdom_header = self.ipdom.get(header.index()).copied().flatten();
 
-        let loop_exit = self
-            .ipdom
-            .get(header.index())
-            .copied()
-            .flatten()
-            .filter(|e| candidate_exits.contains(e))
-            .or_else(|| {
-                candidate_exits
-                    .iter()
-                    .copied()
-                    .find(|e| header_succs.contains(e))
-            })
-            .or_else(|| {
-                candidate_exits
-                    .iter()
-                    .copied()
-                    .find(|&e| {
-                        self.ir.block(e).start_pc > max_loop_pc
-                            && !self.block_always_returns_or_throws(e, outer_stop)
-                    })
-            })
-            .or_else(|| {
-                candidate_exits
-                    .iter()
-                    .copied()
-                    .find(|&e| !self.block_always_returns_or_throws(e, outer_stop))
-            })
-            .or_else(|| candidate_exits.first().copied());
-
-        // Even when a loop exits ONLY directly to an `outer_stop` / out-of-scope block (e.g., a
-        // `while` loop at the end of a `try` block whose exit IS `try_follow`!), we MUST still
-        // register that exit as `break_target` so the loop emits `while (cond)` or `break;`
-        // instead of silently turning into an infinite `while (true)` loop!
-        let break_target = loop_exit.or_else(|| {
-            exits
-                .iter()
-                .copied()
-                .find(|e| outer_stop.contains(e))
+        // Pick primary exit from a sorted candidate list:
+        // 1. Prefer `ipdom[header]`;
+        // 2. Else direct exit from `header` (natural `while (cond)` exit);
+        // 3. Else direct exit from a latch placed after `max_loop_pc` (natural `do-while` exit);
+        // 4. Else exit placed after `max_loop_pc` that is not a trivial immediate return/throw;
+        // 5. Else any exit placed after `max_loop_pc` (preferring post-loop over mid-loop `throw`/`return`);
+        // 6. Else exit that is not a trivial immediate return/throw;
+        // 7. Else earliest candidate exit by `start_pc`.
+        let pick_primary = |cands: &[BlockId]| -> Option<BlockId> {
+            ipdom_header
+                .filter(|e| cands.contains(e))
+                .or_else(|| cands.iter().copied().find(|e| header_succs.contains(e)))
                 .or_else(|| {
-                    exits
+                    cands.iter().copied().find(|&e| {
+                        latch_succs.contains(&e) && self.ir.block(e).start_pc > max_loop_pc
+                    })
+                })
+                .or_else(|| {
+                    cands.iter().copied().find(|&e| {
+                        self.ir.block(e).start_pc > max_loop_pc
+                            && !self.is_direct_return_or_throw(e)
+                    })
+                })
+                .or_else(|| {
+                    cands
                         .iter()
                         .copied()
-                        .find(|e| {
-                            !self.continue_stack.iter().any(|c| c.header == *e)
-                                && !self.break_stack.iter().any(|bk| bk.target == *e)
-                        })
+                        .find(|&e| self.ir.block(e).start_pc > max_loop_pc)
                 })
-        });
+                .or_else(|| {
+                    cands
+                        .iter()
+                        .copied()
+                        .find(|&e| !self.is_direct_return_or_throw(e))
+                })
+                .or_else(|| cands.first().copied())
+        };
+
+        let mut loop_exit = pick_primary(&candidate_exits);
+        let mut break_target = loop_exit;
+
+        // If `ipdom[header]` is directly in `outer_stop` and every other non-enclosing exit
+        // strictly terminates into it (e.g. a trampoline `goto ipdom_header` or early return),
+        // use `ipdom[header]` directly as `break_target` (with `loop_exit = None`) so no
+        // redundant LabeledBlock is needed.
+        if let Some(s_ipdom) = ipdom_header.filter(|e| stop_exits.contains(e)) {
+            let all_other_terminate = exits
+                .iter()
+                .copied()
+                .filter(|&e| e != s_ipdom && !is_enclosing_control(e))
+                .all(|e| self.loop_exit_tail_always_terminates(e, Some(s_ipdom), outer_stop));
+            if all_other_terminate {
+                break_target = Some(s_ipdom);
+                loop_exit = None;
+            }
+        }
+
+        // If there is no in-scope primary exit:
+        // - If an exit directly hits `outer_stop`, register it as `break_target` (`loop_exit = None`,
+        //   since the enclosing region emits `outer_stop`).
+        // - Otherwise, if an exit leaves `scope_blocks` without hitting `outer_stop` or an enclosing
+        //   control target (e.g., an early-return or `finally` tail right after an inner loop),
+        //   register it as BOTH `break_target` and `loop_exit` so it is emitted after the loop
+        //   rather than silently dropped!
+        if break_target.is_none() {
+            if let Some(se) = pick_primary(&stop_exits) {
+                break_target = Some(se);
+            } else if let Some(oe) = pick_primary(&out_of_scope_exits) {
+                break_target = Some(oe);
+                loop_exit = Some(oe);
+            }
+        }
 
         // Check if header can be emitted cleanly as `while (cond)`!
         let header_stmts = self.live_block_stmts(header);
@@ -1054,16 +1226,22 @@ impl<'a> Structurer<'a> {
             None
         };
 
-        // Collect secondary exits (multi-exit loops) that need enclosing LabeledBlocks.
-        // Skip exits that strictly return/throw (they are cleaner emitted inline inside the loop
-        // and may live inside an inner `try` block within the loop!).
-        let secondary_exits: Vec<BlockId> = candidate_exits
+        // Collect secondary exits (multi-exit loops) that need enclosing LabeledBlocks:
+        // EVERY exit that isn't `break_target`, isn't already on an enclosing break/continue
+        // stack, and does NOT strictly terminate into return/throw/`break_target`/enclosing-control
+        // without touching `outer_stop` MUST get a LabeledBlock!
+        // Sort non-`outer_stop` exits before `outer_stop` exits so cascading into `outer_stop`
+        // produces minimal LabeledBlocks.
+        let mut secondary_exits: Vec<BlockId> = exits
             .iter()
             .copied()
             .filter(|&e| {
-                Some(e) != loop_exit && !self.block_always_returns_or_throws(e, outer_stop)
+                Some(e) != break_target
+                    && !is_enclosing_control(e)
+                    && !self.loop_exit_tail_always_terminates(e, break_target, outer_stop)
             })
             .collect();
+        secondary_exits.sort_by_key(|&b| (outer_stop.contains(&b), self.ir.block(b).start_pc));
 
         let mut sec_labels: Vec<(BlockId, u32)> = Vec::new();
         for &se in &secondary_exits {
@@ -1093,16 +1271,19 @@ impl<'a> Structurer<'a> {
             requires_label: false,
         });
 
-        // Stop set inside the loop does NOT include `break_target` or `header` — those are handled
-        // via `break_stack` / `continue_stack` so `break;` and `continue;` are emitted!
-        let mut inner_stop = outer_stop.clone();
-        if let Some(ex) = break_target {
-            inner_stop.remove(&ex);
-        }
-        inner_stop.remove(&header);
+        // Soundness invariant: inside a loop body, falling through to `Region::Empty` returns to
+        // `header` — NEVER to an `outer_stop` block! Every exit capable of reaching `outer_stop`
+        // is already registered on `break_stack` (as `break_target` or a `secondary_exit`), so
+        // `inner_stop` MUST be empty to prevent silent non-exiting fallthroughs.
+        let inner_stop: HashSet<BlockId> = HashSet::new();
 
         let (kind, body) = if let Some((cond, body_entry)) = while_shape {
-            let b = self.structure_from(body_entry, &inner_stop, Some(&loop_body_set));
+            self.visited_blocks[header.index()] = true;
+            let b = if body_entry == header {
+                self.ir.alloc_region(Region::Empty)
+            } else {
+                self.structure_from(body_entry, &inner_stop, Some(&loop_body_set))
+            };
             (LoopKind::While { cond }, b)
         } else {
             let b = self.structure_from(header, &inner_stop, Some(&loop_body_set));
@@ -1146,14 +1327,15 @@ impl<'a> Structurer<'a> {
                 let mut inside = vec![result_region];
                 if let Some(prim) = cur_next {
                     if !outer_stop.contains(&prim) {
+                        let prim_scope = scope_blocks.filter(|a| a.contains(&prim));
                         let (reaches_se, exits_without_se) = self
-                            .analyze_exit_reachability(prim, se, outer_stop, scope_blocks);
+                            .analyze_exit_reachability(prim, se, outer_stop, prim_scope);
                         if reaches_se && !exits_without_se {
                             // Pure cascade: `prim` flows exclusively into `se`, so falling out of
                             // `L_se` directly into `se` is exact.
                             let mut prim_stop = outer_stop.clone();
                             prim_stop.insert(se);
-                            let prim_r = self.structure_from(prim, &prim_stop, scope_blocks);
+                            let prim_r = self.structure_from(prim, &prim_stop, prim_scope);
                             inside.push(prim_r);
                         } else {
                             // Divergent or mixed exit: paths inside `prim` that target `se` emit
@@ -1165,7 +1347,7 @@ impl<'a> Structurer<'a> {
                                 used_labeled: false,
                                 requires_label: true,
                             });
-                            let prim_r = self.structure_from(prim, outer_stop, scope_blocks);
+                            let prim_r = self.structure_from(prim, outer_stop, prim_scope);
                             self.break_stack.pop();
                             inside.push(prim_r);
                             if !region_always_exits(self.ir, prim_r) {
@@ -1201,7 +1383,8 @@ impl<'a> Structurer<'a> {
                 let mut outer_items = vec![result_region];
                 if let Some(last_se) = cur_next {
                     if !outer_stop.contains(&last_se) {
-                        let last_r = self.structure_from(last_se, outer_stop, scope_blocks);
+                        let last_scope = scope_blocks.filter(|a| a.contains(&last_se));
+                        let last_r = self.structure_from(last_se, outer_stop, last_scope);
                         outer_items.push(last_r);
                     }
                 }
@@ -1235,14 +1418,17 @@ impl<'a> Structurer<'a> {
                 || self.break_stack.iter().any(|bk| bk.target == b)
         };
 
-        // Check immediate merge via ipdom[curr]
+        // Check immediate merge via ipdom[curr], falling back to a sound continuation merge
+        // when one or both arms can early-return/throw (e.g. Lombok `equals` diamond chains)
+        // so structuring stays O(N) instead of blowing up exponentially into a state machine.
         let raw_merge = self
             .ipdom
             .get(curr.index())
             .copied()
             .flatten()
             .filter(|&m| m != curr && !stop.contains(&m) && scope_blocks.map_or(true, |a| a.contains(&m)))
-            .filter(|&m| !is_break_or_continue(m));
+            .filter(|&m| !is_break_or_continue(m))
+            .or_else(|| self.find_continuation_merge(curr, true_bb, false_bb, stop, scope_blocks));
 
         // Case 1: `false_bb` IS the merge point -> `if (cond) { then }` then continue at `false_bb`!
         if Some(false_bb) == raw_merge && self.edge_copy_stmts(curr, false_bb).is_empty() {
@@ -1332,6 +1518,54 @@ impl<'a> Structurer<'a> {
             return (self.make_seq(items), Some(true_bb));
         }
 
+        // Case 4b: Early-exit guard flattening when there is no merge point:
+        // `if (cond) { return/throw; } <continuation>` instead of deeply nested `else` pyramids!
+        if raw_merge.is_none() {
+            let is_trivial_leaf = |b: BlockId| {
+                matches!(
+                    self.ir.block(b).terminator,
+                    Terminator::Return(_) | Terminator::Throw(_) | Terminator::Unreachable
+                )
+            };
+            if self.is_small_early_exit_guard(true_bb, stop, scope_blocks)
+                && !is_trivial_leaf(false_bb)
+                && !stop.contains(&false_bb)
+                && !is_break_or_continue(false_bb)
+                && scope_blocks.map_or(true, |a| a.contains(&false_bb))
+            {
+                let then_r = self.transition(curr, true_bb, stop, scope_blocks);
+                let copies_f = self.edge_copy_stmts(curr, false_bb);
+                let mut items = vec![self.ir.alloc_region(Region::If {
+                    cond,
+                    then_region: then_r,
+                    else_region: None,
+                })];
+                if !copies_f.is_empty() {
+                    items.push(self.ir.alloc_region(Region::Block { stmts: copies_f }));
+                }
+                return (self.make_seq(items), Some(false_bb));
+            }
+            if self.is_small_early_exit_guard(false_bb, stop, scope_blocks)
+                && !is_trivial_leaf(true_bb)
+                && !stop.contains(&true_bb)
+                && !is_break_or_continue(true_bb)
+                && scope_blocks.map_or(true, |a| a.contains(&true_bb))
+            {
+                let neg_cond = negate_condition(self.ir, cond);
+                let then_r = self.transition(curr, false_bb, stop, scope_blocks);
+                let copies_t = self.edge_copy_stmts(curr, true_bb);
+                let mut items = vec![self.ir.alloc_region(Region::If {
+                    cond: neg_cond,
+                    then_region: then_r,
+                    else_region: None,
+                })];
+                if !copies_t.is_empty() {
+                    items.push(self.ir.alloc_region(Region::Block { stmts: copies_t }));
+                }
+                return (self.make_seq(items), Some(true_bb));
+            }
+        }
+
         // Case 5: Full `if (cond) { then } else { else }` merging at `raw_merge` (if any).
         let mut inner_stop = stop.clone();
         if let Some(m) = raw_merge {
@@ -1350,6 +1584,192 @@ impl<'a> Structurer<'a> {
             else_region: else_opt,
         });
         (reg, raw_merge)
+    }
+
+    /// Find a sound post-branch continuation merge block `M` when `ipdom[curr]` is `None`
+    /// (typically because one or both branch arms can `return`/`throw`, e.g. Lombok `equals()`).
+    #[inline(never)]
+    fn find_continuation_merge(
+        &self,
+        curr: BlockId,
+        true_bb: BlockId,
+        false_bb: BlockId,
+        stop: &HashSet<BlockId>,
+        scope_blocks: Option<&BTreeSet<BlockId>>,
+    ) -> Option<BlockId> {
+        let is_break_or_continue = |b: BlockId| -> bool {
+            self.continue_stack.iter().any(|c| c.header == b)
+                || self.break_stack.iter().any(|bk| bk.target == b)
+        };
+        let dom_table = if self.idom.get(curr.index()).copied().flatten().is_some() {
+            self.idom
+        } else {
+            self.idom_ex
+        };
+
+        let bfs_in_scope = |start: BlockId| -> HashMap<BlockId, usize> {
+            let mut dist = HashMap::new();
+            let mut q = VecDeque::new();
+            if stop.contains(&start)
+                || is_break_or_continue(start)
+                || scope_blocks.is_some_and(|a| !a.contains(&start))
+            {
+                return dist;
+            }
+            dist.insert(start, 0);
+            q.push_back(start);
+            while let Some(u) = q.pop_front() {
+                if dist.len() >= 256 {
+                    break;
+                }
+                let d = dist[&u];
+                for &s in &self.ir.block(u).succs {
+                    if stop.contains(&s)
+                        || is_break_or_continue(s)
+                        || scope_blocks.is_some_and(|a| !a.contains(&s))
+                    {
+                        continue;
+                    }
+                    if !dist.contains_key(&s) {
+                        dist.insert(s, d + 1);
+                        q.push_back(s);
+                    }
+                }
+            }
+            dist
+        };
+
+        let dist_t = bfs_in_scope(true_bb);
+        if dist_t.is_empty() {
+            return None;
+        }
+        let dist_f = bfs_in_scope(false_bb);
+        if dist_f.is_empty() {
+            return None;
+        }
+
+        let mut best: Option<(usize, u32, BlockId)> = None;
+        for (&cand, &dt) in &dist_t {
+            let Some(&df) = dist_f.get(&cand) else {
+                continue;
+            };
+            if cand == curr {
+                continue;
+            }
+            // Skip pure terminal leaf sinks (`return`/`throw`): we want the real continuation
+            // merge, leaving tiny terminal exits inside the branch arms!
+            if matches!(
+                self.ir.block(cand).terminator,
+                Terminator::Return(_) | Terminator::Throw(_) | Terminator::Unreachable
+            ) {
+                continue;
+            }
+            if !dominates(dom_table, curr, cand) {
+                continue;
+            }
+            // Never pick a merge block sitting in the middle of a `try` group not enclosing `curr`.
+            let mid_try = self.try_groups.iter().any(|tg| {
+                tg.try_blocks.contains(&cand)
+                    && !tg.try_blocks.contains(&curr)
+                    && self.ir.block(cand).start_pc != tg.start_pc
+            });
+            if mid_try {
+                continue;
+            }
+
+            // Soundness invariant: stopping at `cand` (plus active break/continue targets), neither
+            // branch may reach `stop` or leave `scope_blocks` without terminating — otherwise a
+            // path meant for `stop` would fall through into `cand`!
+            let arm_sound = |start: BlockId| -> bool {
+                let mut seen = HashSet::new();
+                let mut stack = vec![start];
+                while let Some(u) = stack.pop() {
+                    if u == cand || is_break_or_continue(u) {
+                        continue;
+                    }
+                    if stop.contains(&u) {
+                        return false;
+                    }
+                    if scope_blocks.is_some_and(|a| !a.contains(&u))
+                        && !self.block_always_returns_or_throws(u, stop)
+                    {
+                        return false;
+                    }
+                    if !seen.insert(u) {
+                        continue;
+                    }
+                    for &s in &self.ir.block(u).succs {
+                        stack.push(s);
+                    }
+                }
+                true
+            };
+
+            if !arm_sound(true_bb) || !arm_sound(false_bb) {
+                continue;
+            }
+
+            let score = (dt + df, self.ir.block(cand).start_pc);
+            if best.map_or(true, |(bd, bpc, _)| score < (bd, bpc)) {
+                best = Some((score.0, score.1, cand));
+            }
+        }
+
+        best.map(|(_, _, b)| b)
+    }
+
+    /// Returns true if `start` is a small acyclic early-exit guard (`<= 6` blocks, strictly inside
+    /// `scope_blocks`, no `try` entry, every path ends in `return`/`throw`/`unreachable`).
+    #[inline(never)]
+    fn is_small_early_exit_guard(
+        &self,
+        start: BlockId,
+        stop: &HashSet<BlockId>,
+        scope_blocks: Option<&BTreeSet<BlockId>>,
+    ) -> bool {
+        let is_break_or_continue = |b: BlockId| -> bool {
+            self.continue_stack.iter().any(|c| c.header == b)
+                || self.break_stack.iter().any(|bk| bk.target == b)
+        };
+        let mut color: HashMap<BlockId, u8> = HashMap::new(); // 1 = visiting, 2 = done
+        let mut stack: Vec<(BlockId, bool)> = vec![(start, false)];
+        let mut visited_count = 0usize;
+        while let Some((u, exit)) = stack.pop() {
+            if exit {
+                color.insert(u, 2);
+                continue;
+            }
+            match color.get(&u).copied() {
+                Some(1) => return false, // cycle!
+                Some(2) => continue,
+                _ => {}
+            }
+            if stop.contains(&u)
+                || is_break_or_continue(u)
+                || scope_blocks.is_some_and(|a| !a.contains(&u))
+                || self.find_entering_try(u, scope_blocks).is_some()
+            {
+                return false;
+            }
+            visited_count += 1;
+            if visited_count > 6 {
+                return false;
+            }
+            color.insert(u, 1);
+            stack.push((u, true));
+            match &self.ir.block(u).terminator {
+                Terminator::Return(_) | Terminator::Throw(_) | Terminator::Unreachable => {}
+                Terminator::Goto(t) => stack.push((*t, false)),
+                Terminator::CondBranch {
+                    true_bb, false_bb, ..
+                } => {
+                    stack.push((*true_bb, false));
+                    stack.push((*false_bb, false));
+                }
+                Terminator::Switch { .. } => return false,
+            }
+        }
+        true
     }
 
     fn structure_switch(
@@ -1509,6 +1929,31 @@ impl<'a> Structurer<'a> {
         };
         (final_reg, switch_follow)
     }
+}
+
+fn has_unvisited_normal_reachable(
+    blocks: &[crate::ir::BasicBlock],
+    entry: BlockId,
+    visited: &[bool],
+) -> bool {
+    let mut seen = vec![false; blocks.len()];
+    let mut stack = Vec::new();
+    if entry.index() < blocks.len() {
+        seen[entry.index()] = true;
+        stack.push(entry);
+    }
+    while let Some(u) = stack.pop() {
+        if !visited[u.index()] {
+            return true;
+        }
+        for &s in &blocks[u.index()].succs {
+            if !seen[s.index()] {
+                seen[s.index()] = true;
+                stack.push(s);
+            }
+        }
+    }
+    false
 }
 
 fn find_or_alloc_handler_exception_var(
@@ -7142,6 +7587,288 @@ mod tests {
         assert!(
             ir.structure_error.is_some(),
             "expected irreducible constructor CFG to fail closed"
+        );
+    }
+
+    fn count_breaks_in_region(ir: &MethodIr, rid: RegionId) -> usize {
+        match ir.region(rid) {
+            Region::Break(_) => 1,
+            Region::Seq(items) => items.iter().map(|&r| count_breaks_in_region(ir, r)).sum(),
+            Region::If {
+                then_region,
+                else_region,
+                ..
+            } => {
+                count_breaks_in_region(ir, *then_region)
+                    + else_region.map_or(0, |e| count_breaks_in_region(ir, e))
+            }
+            Region::Loop { body, .. }
+            | Region::Synchronized { body, .. }
+            | Region::LabeledBlock { body, .. } => count_breaks_in_region(ir, *body),
+            Region::Switch { cases, .. } => cases
+                .iter()
+                .map(|c| count_breaks_in_region(ir, c.body))
+                .sum(),
+            Region::TryCatch {
+                try_body,
+                catches,
+                finally_body,
+            }
+            | Region::TryWithResources {
+                try_body,
+                catches,
+                finally_body,
+                ..
+            } => {
+                count_breaks_in_region(ir, *try_body)
+                    + catches
+                        .iter()
+                        .map(|c| count_breaks_in_region(ir, c.body))
+                        .sum::<usize>()
+                    + finally_body.map_or(0, |f| count_breaks_in_region(ir, f))
+            }
+            _ => 0,
+        }
+    }
+
+    fn region_has_stmt(ir: &MethodIr, rid: RegionId, target: StmtId) -> bool {
+        match ir.region(rid) {
+            Region::Block { stmts } => stmts.contains(&target),
+            Region::Seq(items) => items.iter().any(|&r| region_has_stmt(ir, r, target)),
+            Region::If {
+                then_region,
+                else_region,
+                ..
+            } => {
+                region_has_stmt(ir, *then_region, target)
+                    || else_region.map_or(false, |e| region_has_stmt(ir, e, target))
+            }
+            Region::Loop { body, .. }
+            | Region::Synchronized { body, .. }
+            | Region::LabeledBlock { body, .. } => region_has_stmt(ir, *body, target),
+            Region::Switch { cases, .. } => cases.iter().any(|c| region_has_stmt(ir, c.body, target)),
+            Region::TryCatch {
+                try_body,
+                catches,
+                finally_body,
+            }
+            | Region::TryWithResources {
+                try_body,
+                catches,
+                finally_body,
+                ..
+            } => {
+                region_has_stmt(ir, *try_body, target)
+                    || catches.iter().any(|c| region_has_stmt(ir, c.body, target))
+                    || finally_body.map_or(false, |f| region_has_stmt(ir, f, target))
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn loop_exit_trampoline_preserves_edge_copy_and_break() {
+        // Mirrors `CharChunk.lastSlash()`:
+        //   B0: goto B1
+        //   B1 (header): if (p0) goto B4 [copy: out = p1] else goto B2
+        //   B2:          if (p0) goto B1 else goto B3
+        //   B3 (trampoline, outside NaturalLoop.body): goto B4 [copy: out = p2]
+        //   B4:          return out
+        let mut ir = MethodIr::new(
+            "LastSlash".to_string(),
+            Some("java/lang/Object".to_string()),
+            "lastSlash".to_string(),
+            true,
+            vec![JType::Boolean, JType::Int, JType::Int],
+            JType::Int,
+            4,
+        );
+        let p0 = ir.alloc_var("p0".to_string(), JType::Boolean, VarKind::Param, Some(0), false);
+        let p1 = ir.alloc_var("p1".to_string(), JType::Int, VarKind::Param, Some(1), false);
+        let p2 = ir.alloc_var("p2".to_string(), JType::Int, VarKind::Param, Some(2), false);
+        let out_var = ir.alloc_var("out".to_string(), JType::Int, VarKind::Local, Some(3), false);
+        ir.param_vars.extend([p0, p1, p2]);
+
+        let cond = ir.alloc_value(JType::Boolean, ValueOp::Var(p0), Some(18));
+        let v_p1 = ir.alloc_value(JType::Int, ValueOp::Var(p1), Some(21));
+        let v_p2 = ir.alloc_value(JType::Int, ValueOp::Var(p2), Some(36));
+        let v_out = ir.alloc_value(JType::Int, ValueOp::Var(out_var), Some(39));
+
+        let copy_b1_b4 = ir.alloc_stmt(
+            Stmt::AssignVar {
+                var: out_var,
+                value: v_p1,
+            },
+            Some(21),
+        );
+        let copy_b3_b4 = ir.alloc_stmt(
+            Stmt::AssignVar {
+                var: out_var,
+                value: v_p2,
+            },
+            Some(36),
+        );
+
+        let b0 = ir.alloc_block(0, 18);
+        let b1 = ir.alloc_block(18, 24);
+        let b2 = ir.alloc_block(24, 36);
+        let b3 = ir.alloc_block(36, 39);
+        let b4 = ir.alloc_block(39, 42);
+        ir.entry = b0;
+
+        ir.block_mut(b0).terminator = Terminator::Goto(b1);
+        ir.block_mut(b1).terminator = Terminator::CondBranch {
+            cond,
+            true_bb: b4,
+            false_bb: b2,
+        };
+        ir.block_mut(b1).edge_copies.push((b4, vec![copy_b1_b4]));
+        ir.block_mut(b2).terminator = Terminator::CondBranch {
+            cond,
+            true_bb: b1,
+            false_bb: b3,
+        };
+        ir.block_mut(b3).terminator = Terminator::Goto(b4);
+        ir.block_mut(b3).edge_copies.push((b4, vec![copy_b3_b4]));
+        ir.block_mut(b4).terminator = Terminator::Return(Some(v_out));
+        rebuild_cfg_edges(&mut ir.blocks);
+
+        structure_cfg(&mut ir);
+        let root = ir.root_region.expect("root region");
+        // Must NOT fall back to state machine, and must emit BOTH loop breaks and BOTH edge copies!
+        let has_state_var = ir.vars.iter().any(|v| v.name == "__jprism_state");
+        assert!(!has_state_var, "expected structured loop, not state machine");
+        assert_eq!(
+            count_breaks_in_region(&ir, root),
+            2,
+            "expected both loop exit branches (header exit + B3 trampoline) to emit break"
+        );
+        assert!(
+            region_has_stmt(&ir, root, copy_b1_b4) && region_has_stmt(&ir, root, copy_b3_b4),
+            "expected both phi edge copies to be preserved"
+        );
+    }
+
+    #[test]
+    fn nested_loop_direct_outer_stop_exit_emits_labeled_break() {
+        // B0: if (p0) goto B1 else goto B5 (outer_stop = B5)
+        // B1 (loop header): if (p0) goto B2 else goto B4 (post-loop inside if)
+        // B2: if (p1) goto B5 (direct exit to outer_stop!) else goto B3
+        // B3: goto B1
+        // B4: out = 1; goto B5
+        // B5: return out
+        let mut ir = MethodIr::new(
+            "DirectStop".to_string(),
+            Some("java/lang/Object".to_string()),
+            "run".to_string(),
+            true,
+            vec![JType::Boolean, JType::Boolean],
+            JType::Int,
+            3,
+        );
+        let p0 = ir.alloc_var("p0".to_string(), JType::Boolean, VarKind::Param, Some(0), false);
+        let p1 = ir.alloc_var("p1".to_string(), JType::Boolean, VarKind::Param, Some(1), false);
+        let out_var = ir.alloc_var("out".to_string(), JType::Int, VarKind::Local, Some(2), false);
+        ir.param_vars.extend([p0, p1]);
+
+        let c0 = ir.alloc_value(JType::Boolean, ValueOp::Var(p0), Some(0));
+        let c1 = ir.alloc_value(JType::Boolean, ValueOp::Var(p1), Some(8));
+        let one = ir.alloc_value(JType::Int, ValueOp::Const(Literal::Int(1)), Some(16));
+        let v_out = ir.alloc_value(JType::Int, ValueOp::Var(out_var), Some(20));
+        let set_one = ir.alloc_stmt(
+            Stmt::AssignVar {
+                var: out_var,
+                value: one,
+            },
+            Some(16),
+        );
+
+        let b0 = ir.alloc_block(0, 4);
+        let b1 = ir.alloc_block(4, 8);
+        let b2 = ir.alloc_block(8, 12);
+        let b3 = ir.alloc_block(12, 16);
+        let b4 = ir.alloc_block(16, 20);
+        let b5 = ir.alloc_block(20, 24);
+        ir.entry = b0;
+
+        ir.block_mut(b0).terminator = Terminator::CondBranch {
+            cond: c0,
+            true_bb: b1,
+            false_bb: b5,
+        };
+        ir.block_mut(b1).terminator = Terminator::CondBranch {
+            cond: c0,
+            true_bb: b2,
+            false_bb: b4,
+        };
+        ir.block_mut(b2).terminator = Terminator::CondBranch {
+            cond: c1,
+            true_bb: b5,
+            false_bb: b3,
+        };
+        ir.block_mut(b3).terminator = Terminator::Goto(b1);
+        ir.block_mut(b4).stmts.push(set_one);
+        ir.block_mut(b4).terminator = Terminator::Goto(b5);
+        ir.block_mut(b5).terminator = Terminator::Return(Some(v_out));
+        rebuild_cfg_edges(&mut ir.blocks);
+
+        structure_cfg(&mut ir);
+        let root = ir.root_region.expect("root region");
+        let has_state_var = ir.vars.iter().any(|v| v.name == "__jprism_state");
+        assert!(!has_state_var, "expected clean labeled-block structuring");
+        assert!(
+            count_breaks_in_region(&ir, root) >= 1,
+            "expected direct jump from loop to outer_stop to emit a labeled break"
+        );
+        assert!(region_has_stmt(&ir, root, set_one));
+    }
+
+    #[test]
+    fn single_block_while_loop_has_empty_body() {
+        // B0: if (p0) goto B0 else goto B1
+        // B1: return
+        let mut ir = MethodIr::new(
+            "SelfLoop".to_string(),
+            Some("java/lang/Object".to_string()),
+            "spin".to_string(),
+            true,
+            vec![JType::Boolean],
+            JType::Void,
+            1,
+        );
+        let p0 = ir.alloc_var("p0".to_string(), JType::Boolean, VarKind::Param, Some(0), false);
+        ir.param_vars.push(p0);
+        let cond = ir.alloc_value(JType::Boolean, ValueOp::Var(p0), Some(0));
+
+        let b0 = ir.alloc_block(0, 4);
+        let b1 = ir.alloc_block(4, 8);
+        ir.entry = b0;
+        ir.block_mut(b0).terminator = Terminator::CondBranch {
+            cond,
+            true_bb: b0,
+            false_bb: b1,
+        };
+        ir.block_mut(b1).terminator = Terminator::Return(None);
+        rebuild_cfg_edges(&mut ir.blocks);
+
+        structure_cfg(&mut ir);
+        let root = ir.root_region.expect("root region");
+        let loop_rid = match ir.region(root) {
+            Region::Loop { .. } => root,
+            Region::Seq(items) => items[0],
+            other => panic!("unexpected root region: {other:?}"),
+        };
+        let Region::Loop {
+            kind: LoopKind::While { .. },
+            body,
+            ..
+        } = ir.region(loop_rid)
+        else {
+            panic!("expected single-block self-loop to structure as While, got {:?}", ir.region(loop_rid));
+        };
+        assert!(
+            matches!(ir.region(*body), Region::Empty),
+            "expected empty body for self-loop while(cond){{}} instead of re-evaluating cond"
         );
     }
 }

@@ -1951,6 +1951,483 @@ public class AnonInitOracle {
     }
 }
 
+#[test]
+fn oracle_loop_exit_trampoline_scope_and_outer_stop_soundness() {
+    let src = r#"
+package demo.loopcfg;
+
+public class LoopCfgSoundnessOracle {
+    static int trace = 0;
+    static int spinSteps = 0;
+
+    static void step(int d) {
+        trace = trace * 10 + d;
+    }
+
+    // 1. Exact `CharChunk.lastSlash()` pattern:
+    //    `if (c[--pos] == '/') break;` compiles to `if_icmpne header; goto exit;`
+    //    where the goto trampoline sits outside `NaturalLoop.body` and carries a phi copy!
+    static int lastSlash(char[] c, int start, int end) {
+        int pos = end;
+        while (pos > start) {
+            if (c[--pos] == '/') {
+                break;
+            }
+        }
+        return pos;
+    }
+
+    // 2. Exact `CharChunk.nthSlash()` pattern: multiple continue branches + break trampoline
+    static int nthSlash(char[] c, int start, int end, int n) {
+        int pos = start;
+        int count = 0;
+        while (pos < end) {
+            if (c[pos++] == '/') {
+                count++;
+                if (count == n) {
+                    pos--;
+                    break;
+                }
+            }
+        }
+        return pos;
+    }
+
+    // 3. Exact `CharChunk.equals(char[], int, int)` pattern:
+    //    `if (a == b) { ... continue; } return false;` where `return false;` is outside NaturalLoop.body
+    static boolean chunkEquals(char[] a, int start, int end, char[] b, int off2, int len2) {
+        if (a == null && b == null) return true;
+        if (a == null || b == null || end - start != len2) return false;
+        int off1 = start;
+        int len = end - start;
+        while (len-- > 0) {
+            if (a[off1++] != b[off2++]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 4. Exact `WebModule$FilterMappingAction.readXml` pattern:
+    //    do-while loop with mid-loop `throw` (smaller PC than loop exit) followed by a second loop!
+    static int doWhileMidLoopThrowThenSecondLoop(String[] tokens, boolean repeat) {
+        int idx = 0;
+        int count = 0;
+        do {
+            if (idx < tokens.length && "url".equals(tokens[idx])) {
+                count += 1;
+                idx++;
+            } else if (idx < tokens.length && "servlet".equals(tokens[idx])) {
+                count += 10;
+                idx++;
+            } else {
+                throw new IllegalArgumentException("bad:" + idx);
+            }
+        } while (repeat && idx < tokens.length && ("url".equals(tokens[idx]) || "servlet".equals(tokens[idx])));
+
+        int disp = 0;
+        while (idx < tokens.length && "disp".equals(tokens[idx])) {
+            disp += 100;
+            idx++;
+        }
+        return count + disp;
+    }
+
+    // 5. Loop exit directly targeting `outer_stop` of enclosing `if` while primary exit runs `postLoop`:
+    static int nestedLoopDirectStopExit(boolean flag, int limit, int hitAt) {
+        trace = 0;
+        L: {
+            if (flag) {
+                step(1);
+                int i = 0;
+                while (i < limit) {
+                    if (i == hitAt) {
+                        break L;
+                    }
+                    step(2);
+                    i++;
+                }
+                step(3);
+            }
+        }
+        step(4);
+        return trace;
+    }
+
+    // 6. Loop with break trampoline inside an `if`, where `ipdom[header]` is `outer_stop`!
+    static int loopInsideIfWithBreakTrampoline(boolean flag, char[] c, int start, int end) {
+        int pos = end;
+        if (flag) {
+            while (pos > start) {
+                if (c[--pos] == '/') {
+                    break;
+                }
+            }
+        }
+        return pos;
+    }
+
+    // 7. Inner loop whose only non-enclosing exit (`return row;`) lies outside outer loop's NaturalLoop.body!
+    static int innerLoopOutOfScopeReturn(int[][] rows) {
+        int i = 0;
+        outer:
+        while (i < rows.length) {
+            int row = i++;
+            int j = 0;
+            while (j < rows[row].length) {
+                if (rows[row][j] < 0) {
+                    continue outer;
+                }
+                j++;
+            }
+            return row;
+        }
+        return -1;
+    }
+
+    // 8. Loop inside `try { ... } finally { ... }` exiting directly to early-return `finally` outside `try_blocks`
+    static int tryWithLoopAndFinallyReturn(int[] arr, int target) {
+        trace = 0;
+        try {
+            int i = 0;
+            while (i < arr.length) {
+                if (arr[i] == target) {
+                    break;
+                }
+                step(1);
+                i++;
+            }
+            return i * 1000 + trace;
+        } finally {
+            step(9);
+        }
+    }
+
+    // 9. `try/catch` inside a loop whose shared post-try return throws an exception that MUST NOT be caught!
+    static int riskyPost(int v) {
+        if (v < 0) {
+            throw new IllegalStateException("post-fail:" + v);
+        }
+        return v * 2;
+    }
+
+    static String tryCatchInsideLoopWithRiskyPostReturn(int[] arr) {
+        try {
+            int i = 0;
+            while (i < arr.length) {
+                if (arr[i] == 0) {
+                    i++;
+                    continue;
+                }
+                int r;
+                try {
+                    if (arr[i] == 99) {
+                        throw new IllegalStateException("inner-fail");
+                    }
+                    r = arr[i];
+                } catch (IllegalStateException e) {
+                    r = -5;
+                }
+                return "ok:" + riskyPost(r);
+            }
+            return "none";
+        } catch (IllegalStateException outer) {
+            return "outer:" + outer.getMessage();
+        }
+    }
+
+    // 10. Single-block self-loop with side-effecting condition: must evaluate ONCE per iteration!
+    static boolean advance() {
+        spinSteps++;
+        return spinSteps < 4;
+    }
+
+    static int emptyBodyWhileWithSideEffect() {
+        spinSteps = 0;
+        while (advance()) {
+        }
+        return spinSteps;
+    }
+
+    // 11. Exact `JspServlet.isPreCompilationRequest` pattern: nested branches w/ continue + return + throw
+    static String queryLoop(String q) {
+        if (q == null) return "null";
+        if (q.equals("flag")) return "true";
+        int pos = 0;
+        while (pos < q.length()) {
+            if (!q.startsWith("flag", pos)) {
+                int amp = q.indexOf('&', pos);
+                if (amp != -1) {
+                    pos = amp + 1;
+                    continue;
+                }
+                break;
+            }
+            int after = pos + 4;
+            if (after == q.length() || q.charAt(after) == '&') {
+                return "true";
+            }
+            if (q.charAt(after) != '=') {
+                pos = after;
+                continue;
+            }
+            int amp = q.indexOf('&', after + 1);
+            String val = amp != -1 ? q.substring(after + 1, amp) : q.substring(after + 1);
+            if (val.equals("") || val.equals("true")) {
+                return "true";
+            }
+            if (val.equals("false")) {
+                return "false";
+            }
+            return "err:" + val;
+        }
+        return "false";
+    }
+
+    public static void main(String[] args) {
+        char[] p1 = "/admin/foo/bar".toCharArray();
+        char[] p2 = "noslash".toCharArray();
+        char[] p3 = "/only".toCharArray();
+        System.out.println("ls=" + lastSlash(p1, 0, p1.length) + "," + lastSlash(p1, 0, 7) + "," + lastSlash(p2, 0, p2.length) + "," + lastSlash(p3, 0, p3.length));
+        System.out.println("ns=" + nthSlash(p1, 0, p1.length, 1) + "," + nthSlash(p1, 0, p1.length, 2) + "," + nthSlash(p1, 0, p1.length, 3) + "," + nthSlash(p1, 0, p1.length, 9));
+        System.out.println("eq=" + chunkEquals(p1, 1, 6, "admin".toCharArray(), 0, 5) + "," + chunkEquals(p1, 1, 6, "admix".toCharArray(), 0, 5) + "," + chunkEquals(null, 0, 0, null, 0, 0));
+
+        System.out.println("dw1=" + doWhileMidLoopThrowThenSecondLoop(new String[]{"url", "servlet", "disp", "disp"}, true));
+        System.out.println("dw2=" + doWhileMidLoopThrowThenSecondLoop(new String[]{"url", "disp"}, false));
+        try {
+            doWhileMidLoopThrowThenSecondLoop(new String[]{"other"}, true);
+            System.out.println("dw3=unexpected");
+        } catch (IllegalArgumentException e) {
+            System.out.println("dw3=" + e.getMessage());
+        }
+
+        System.out.println("ds=" + nestedLoopDirectStopExit(true, 3, 1) + "," + nestedLoopDirectStopExit(true, 3, 9) + "," + nestedLoopDirectStopExit(false, 3, 1));
+        System.out.println("lt=" + loopInsideIfWithBreakTrampoline(true, p1, 0, p1.length) + "," + loopInsideIfWithBreakTrampoline(true, p2, 0, p2.length) + "," + loopInsideIfWithBreakTrampoline(false, p1, 0, p1.length));
+
+        int[][] mat = new int[][]{{-1, 2}, {3, -4}, {5, 6}, {7}};
+        int[][] matNone = new int[][]{{-1}, {-2}};
+        System.out.println("ir=" + innerLoopOutOfScopeReturn(mat) + "," + innerLoopOutOfScopeReturn(matNone));
+
+        System.out.println("tf1=" + tryWithLoopAndFinallyReturn(new int[]{10, 20, 30}, 20) + ":t=" + trace);
+        System.out.println("tf2=" + tryWithLoopAndFinallyReturn(new int[]{10, 20}, 99) + ":t=" + trace);
+
+        System.out.println("rp1=" + tryCatchInsideLoopWithRiskyPostReturn(new int[]{0, 7}));
+        System.out.println("rp2=" + tryCatchInsideLoopWithRiskyPostReturn(new int[]{0, 99}));
+        System.out.println("rp3=" + tryCatchInsideLoopWithRiskyPostReturn(new int[]{0, 0}));
+
+        System.out.println("spin=" + emptyBodyWhileWithSideEffect());
+        System.out.println("ql=" + queryLoop("a=1&flag=true&b=2") + "," + queryLoop("flag=false") + "," + queryLoop("flag=bad") + "," + queryLoop("flagx&flag") + "," + queryLoop("none"));
+    }
+}
+"#;
+
+    for tc in available_toolchains() {
+        run_differential_oracle(
+            "loop_cfg_soundness_g",
+            &tc,
+            &["-g"],
+            &[("demo/loopcfg/LoopCfgSoundnessOracle.java", src)],
+            "demo.loopcfg.LoopCfgSoundnessOracle",
+        );
+        run_differential_oracle(
+            "loop_cfg_soundness_nog",
+            &tc,
+            &["-g:none"],
+            &[("demo/loopcfg/LoopCfgSoundnessOracle.java", src)],
+            "demo.loopcfg.LoopCfgSoundnessOracle",
+        );
+    }
+}
+
+#[test]
+fn oracle_lombok_equals_catch_loop_and_guard_flattening_no_state_machine() {
+    let src = r#"
+package demo.readability;
+
+import java.util.Arrays;
+import java.util.List;
+
+public class ReadabilityOracle {
+    static final class BigBean {
+        int a, b, c;
+        String s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12;
+
+        BigBean(int a, int b, int c, String prefix) {
+            if (prefix == null) {
+                throw new NullPointerException("prefix");
+            }
+            if (a < 0) {
+                throw new IllegalArgumentException("a");
+            }
+            this.a = a;
+            this.b = b;
+            this.c = c;
+            this.s1 = prefix + "1";
+            this.s2 = prefix + "2";
+            this.s3 = prefix + "3";
+            this.s4 = prefix + "4";
+            this.s5 = prefix + "5";
+            this.s6 = prefix + "6";
+            this.s7 = prefix + "7";
+            this.s8 = prefix + "8";
+            this.s9 = prefix + "9";
+            this.s10 = prefix + "10";
+            this.s11 = prefix + "11";
+            this.s12 = prefix + "12";
+        }
+
+        boolean canEqual(Object other) {
+            return other instanceof BigBean;
+        }
+
+        // Exact Lombok @EqualsAndHashCode bytecode shape across 15 fields
+        @Override
+        public boolean equals(Object o) {
+            if (o == this) return true;
+            if (!(o instanceof BigBean)) return false;
+            BigBean other = (BigBean) o;
+            if (!other.canEqual(this)) return false;
+            if (this.a != other.a) return false;
+            if (this.b != other.b) return false;
+            if (this.c != other.c) return false;
+            Object t1 = this.s1, o1 = other.s1;
+            if (t1 == null ? o1 != null : !t1.equals(o1)) return false;
+            Object t2 = this.s2, o2 = other.s2;
+            if (t2 == null ? o2 != null : !t2.equals(o2)) return false;
+            Object t3 = this.s3, o3 = other.s3;
+            if (t3 == null ? o3 != null : !t3.equals(o3)) return false;
+            Object t4 = this.s4, o4 = other.s4;
+            if (t4 == null ? o4 != null : !t4.equals(o4)) return false;
+            Object t5 = this.s5, o5 = other.s5;
+            if (t5 == null ? o5 != null : !t5.equals(o5)) return false;
+            Object t6 = this.s6, o6 = other.s6;
+            if (t6 == null ? o6 != null : !t6.equals(o6)) return false;
+            Object t7 = this.s7, o7 = other.s7;
+            if (t7 == null ? o7 != null : !t7.equals(o7)) return false;
+            Object t8 = this.s8, o8 = other.s8;
+            if (t8 == null ? o8 != null : !t8.equals(o8)) return false;
+            Object t9 = this.s9, o9 = other.s9;
+            if (t9 == null ? o9 != null : !t9.equals(o9)) return false;
+            Object t10 = this.s10, o10 = other.s10;
+            if (t10 == null ? o10 != null : !t10.equals(o10)) return false;
+            Object t11 = this.s11, o11 = other.s11;
+            if (t11 == null ? o11 != null : !t11.equals(o11)) return false;
+            Object t12 = this.s12, o12 = other.s12;
+            if (t12 == null ? o12 != null : !t12.equals(o12)) return false;
+            return true;
+        }
+    }
+
+    // Loop inside `catch` handler (must NOT be flagged irreducible / state-machined!)
+    static int catchWithLoop(List<String> items, boolean failFirst) {
+        int sum = 0;
+        try {
+            if (failFirst) {
+                throw new IllegalStateException("boom");
+            }
+            sum = 100;
+        } catch (Exception e) {
+            for (String item : items) {
+                sum += item.length();
+            }
+            sum += 1;
+        }
+        return sum;
+    }
+
+    // Nested if-else branches merging into a single local before cleanup (Phi-chain coalescing)
+    static String nestedBranchMerge(int mode, boolean flag) {
+        String tag = null;
+        if (mode == 0) {
+            tag = "zero";
+        } else if (mode == 1) {
+            tag = "one";
+        } else if (mode == 2) {
+            tag = "two";
+        } else if (mode == 3) {
+            tag = flag ? "three-t" : "three-f";
+        } else {
+            tag = "other";
+        }
+        return "tag:" + tag;
+    }
+
+    public static void main(String[] args) {
+        BigBean x = new BigBean(1, 2, 3, "p");
+        BigBean y = new BigBean(1, 2, 3, "p");
+        BigBean z = new BigBean(1, 2, 3, "q");
+        z.s12 = null;
+        BigBean w = new BigBean(1, 2, 3, "p");
+        w.s12 = null;
+        System.out.println("eq=" + x.equals(x) + "," + x.equals(y) + "," + x.equals(z) + "," + x.equals(w) + "," + w.equals(x));
+        System.out.println("cl=" + catchWithLoop(Arrays.asList("aa", "bbb", "cccc"), false) + "," + catchWithLoop(Arrays.asList("aa", "bbb", "cccc"), true));
+        System.out.println("nb=" + nestedBranchMerge(0, false) + "," + nestedBranchMerge(2, false) + "," + nestedBranchMerge(3, true) + "," + nestedBranchMerge(3, false) + "," + nestedBranchMerge(9, false));
+    }
+}
+"#;
+
+    for tc in available_toolchains() {
+        run_differential_oracle(
+            "readability_g",
+            &tc,
+            &["-g"],
+            &[("demo/readability/ReadabilityOracle.java", src)],
+            "demo.readability.ReadabilityOracle",
+        );
+        run_differential_oracle(
+            "readability_nog",
+            &tc,
+            &["-g:none"],
+            &[("demo/readability/ReadabilityOracle.java", src)],
+            "demo.readability.ReadabilityOracle",
+        );
+    }
+
+    // Also assert directly that decompiled BigBean.equals and catchWithLoop have ZERO state machines!
+    let tc = available_toolchains().into_iter().next().unwrap();
+    let work = temp_dir("readability_shape");
+    let src_dir = work.join("src");
+    let cls_dir = work.join("cls");
+    fs::create_dir_all(src_dir.join("demo/readability")).unwrap();
+    fs::create_dir_all(&cls_dir).unwrap();
+    let java_p = src_dir.join("demo/readability/ReadabilityOracle.java");
+    fs::write(&java_p, src).unwrap();
+    let st = Command::new(&tc.javac)
+        .args(["-g", "-d"])
+        .arg(&cls_dir)
+        .arg(&java_p)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let mut class_paths = Vec::new();
+    collect_files_with_ext(&cls_dir, "class", &mut class_paths);
+    let raw_bytes: Vec<Vec<u8>> = class_paths.iter().map(|p| fs::read(p).unwrap()).collect();
+    let parsed: Vec<ClassFile<'_>> = raw_bytes
+        .iter()
+        .map(|b| ClassFile::parse(b).unwrap())
+        .collect();
+    let bundles = decompile_bundle(&parsed, &DecompileOptions::default()).unwrap();
+    let (_, decompiled) = bundles
+        .iter()
+        .find(|(name, _)| name == "demo/readability/ReadabilityOracle")
+        .expect("ReadabilityOracle bundle");
+    assert!(
+        !decompiled.contains("__jprism_state"),
+        "expected ZERO state-machine fallbacks in Lombok equals / catch-loop:\n{decompiled}"
+    );
+    assert!(
+        decompiled.contains("for (") && decompiled.contains("catch (Exception "),
+        "expected structured loop inside catch block:\n{decompiled}"
+    );
+    assert!(
+        !decompiled.contains("tag_1"),
+        "expected Phi-chain coalescing to avoid tag_1..N explosion:\n{decompiled}"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+}
+
 
 
 

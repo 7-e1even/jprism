@@ -1,5 +1,47 @@
+macro_rules! out {
+    ($($arg:tt)*) => {
+        crate::write_out(format_args!($($arg)*))?
+    };
+}
+
+macro_rules! outln {
+    () => {
+        crate::write_out(format_args!("\n"))?
+    };
+    ($($arg:tt)*) => {
+        crate::write_outln(format_args!($($arg)*))?
+    };
+}
+
 mod nav;
 mod update;
+
+pub(crate) fn write_out(args: std::fmt::Arguments<'_>) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut stdout = io::stdout().lock();
+    stdout.write_fmt(args)
+}
+
+pub(crate) fn write_outln(args: std::fmt::Arguments<'_>) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut stdout = io::stdout().lock();
+    stdout.write_fmt(args)?;
+    stdout.write_all(b"\n")
+}
+
+fn is_broken_pipe(mut err: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(io_err) = err.downcast_ref::<io::Error>() {
+            if io_err.kind() == io::ErrorKind::BrokenPipe {
+                return true;
+            }
+        }
+        match err.source() {
+            Some(next) => err = next,
+            None => return false,
+        }
+    }
+}
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -126,6 +168,9 @@ enum Commands {
         /// Output `.jidx` index file path
         #[arg(short, long)]
         output: PathBuf,
+        /// Incrementally add paths into an existing `.jidx` file (preserves previously indexed sources)
+        #[arg(long, visible_alias = "append")]
+        add: bool,
         /// Do not recurse into nested JAR/WAR/EAR archives
         #[arg(long)]
         no_nested: bool,
@@ -282,6 +327,9 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            if is_broken_pipe(err.as_ref()) {
+                return ExitCode::SUCCESS;
+            }
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
@@ -344,6 +392,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Index {
             paths,
             output,
+            add,
             no_nested,
             target_release,
             module,
@@ -352,6 +401,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => nav::cmd_index(
             &paths,
             &output,
+            add,
             !no_nested,
             target_release,
             module,
@@ -391,47 +441,47 @@ fn cmd_classinfo(path: &Path, as_json: bool) -> Result<(), Box<dyn std::error::E
     let info = cf.info();
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&info)?);
+        outln!("{}", serde_json::to_string_pretty(&info)?);
         return Ok(());
     }
 
-    println!("class:      {}", info.class_name);
+    outln!("class:      {}", info.class_name);
     if let Some(sup) = &info.super_name {
-        println!("super:      {sup}");
+        outln!("super:      {sup}");
     }
     if !info.interfaces.is_empty() {
-        println!("interfaces: {}", info.interfaces.join(", "));
+        outln!("interfaces: {}", info.interfaces.join(", "));
     }
-    println!(
+    outln!(
         "version:    {}.{} ({})",
         info.major_version, info.minor_version, info.java_version
     );
-    println!("access:     {}", info.access_flags.join(" "));
-    println!("constants:  {}", info.constant_pool_count);
+    outln!("access:     {}", info.access_flags.join(" "));
+    outln!("constants:  {}", info.constant_pool_count);
     if let Some(sf) = &info.source_file {
-        println!("source:     {sf}");
+        outln!("source:     {sf}");
     }
     if let Some(sig) = &info.signature {
-        println!("signature:  {sig}");
+        outln!("signature:  {sig}");
     }
     if !info.annotations.is_empty() {
-        println!("annotations: {}", info.annotations.join(" "));
+        outln!("annotations: {}", info.annotations.join(" "));
     }
-    println!();
-    println!("fields ({}):", info.fields.len());
+    outln!();
+    outln!("fields ({}):", info.fields.len());
     for f in &info.fields {
         let flags = f.access_flags.join(" ");
-        println!("  {} {} : {}", flags, f.name, f.descriptor);
+        outln!("  {} {} : {}", flags, f.name, f.descriptor);
     }
-    println!();
-    println!("methods ({}):", info.methods.len());
+    outln!();
+    outln!("methods ({}):", info.methods.len());
     for m in &info.methods {
         let flags = m.access_flags.join(" ");
         let code = m
             .code_bytes
             .map(|n| format!(" [{n}B]"))
             .unwrap_or_default();
-        println!("  {} {}{}{}", flags, m.name, m.descriptor, code);
+        outln!("  {} {}{}{}", flags, m.name, m.descriptor, code);
     }
     Ok(())
 }
@@ -527,24 +577,24 @@ fn cmd_inspect(
     };
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        outln!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
 
-    println!("path:            {}", report.path);
-    println!("format:          {}", report.kind.as_str());
+    outln!("path:            {}", report.path);
+    outln!("format:          {}", report.kind.as_str());
     if let Some(h) = &report.sha256 {
-        println!("sha256:          {h}");
+        outln!("sha256:          {h}");
     }
-    println!("classes:         {}", report.class_count);
-    println!("resources:       {}", report.resource_count);
-    println!("nested_archives: {}", report.nested_archive_count);
-    println!("parse_errors:    {}", report.parse_errors.len());
+    outln!("classes:         {}", report.class_count);
+    outln!("resources:       {}", report.resource_count);
+    outln!("nested_archives: {}", report.nested_archive_count);
+    outln!("parse_errors:    {}", report.parse_errors.len());
     for nested in &report.nested_archives {
-        println!("  [archive] {nested}");
+        outln!("  [archive] {nested}");
     }
     for cls in &report.classes {
-        println!(
+        outln!(
             "  [class]   {} ({}, {} methods)",
             cls.info.class_name,
             cls.info.java_version,
@@ -552,7 +602,7 @@ fn cmd_inspect(
         );
     }
     for err in &report.parse_errors {
-        println!("  [error]   {}: {}", err.entry, err.error);
+        outln!("  [error]   {}: {}", err.entry, err.error);
     }
     Ok(())
 }
@@ -591,7 +641,7 @@ fn cmd_serial_tojson(
     };
 
     let json = jprism_serial::to_json_pretty(&bytes)?;
-    println!("{json}");
+    outln!("{json}");
     Ok(())
 }
 
@@ -607,9 +657,9 @@ fn cmd_serial_fromjson(
     if let Some(out_path) = output {
         fs::write(out_path, &bytes)?;
     } else if as_b64 {
-        println!("{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+        outln!("{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
     } else {
-        println!("{}", hex::encode(&bytes));
+        outln!("{}", hex::encode(&bytes));
     }
     Ok(())
 }
@@ -1422,7 +1472,7 @@ fn cmd_decompile_single(
             }
             fs::write(&target, res.source)?;
         } else {
-            print!("{}", res.source);
+            out!("{}", res.source);
         }
         for d in &res.diagnostics {
             eprintln!("warning: stubbed {}.{}: {}", d.class_name, d.method_name, d.message);
@@ -1527,11 +1577,11 @@ fn cmd_decompile_single(
         for (idx, (internal_name, res)) in bundles.iter().enumerate() {
             if bundles.len() > 1 {
                 if idx > 0 {
-                    println!();
+                    outln!();
                 }
-                println!("// === {internal_name}.java ===");
+                outln!("// === {internal_name}.java ===");
             }
-            print!("{}", res.source);
+            out!("{}", res.source);
         }
     }
 

@@ -385,30 +385,30 @@ pub fn cmd_update(opts: UpdateOptions) -> Result<(), Box<dyn std::error::Error>>
 
 fn print_report(report: &UpdateReport, as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
     if as_json {
-        println!("{}", serde_json::to_string_pretty(report)?);
+        outln!("{}", serde_json::to_string_pretty(report)?);
         return Ok(());
     }
     match report.status.as_str() {
         "up_to_date" => {
-            println!(
+            outln!(
                 "jprism {} is already up to date (latest: {}, path: {})",
                 report.current_version, report.target_version, report.binary_path
             );
         }
         "update_available" => {
-            println!(
+            outln!(
                 "Update available: {} -> {} ({})",
                 report.current_version, report.target_version, report.asset
             );
         }
         "updated" => {
-            println!(
+            outln!(
                 "Updated jprism {} -> {} at {}",
                 report.current_version, report.target_version, report.binary_path
             );
         }
         _ => {
-            println!("jprism {} ({})", report.target_version, report.status);
+            outln!("jprism {} ({})", report.target_version, report.status);
         }
     }
     Ok(())

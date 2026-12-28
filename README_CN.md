@@ -126,8 +126,9 @@ jprism dex2jar app.apk -o app.jar [--strict]
 无需将全部 JAR 解包反编译到磁盘，即可构建紧凑的 `.jidx` 二进制索引，快速查询调用链、最短路径、继承关系、交叉引用，并按需反编译单个类或单个方法：
 
 ```bash
-# 构建 .jidx 索引（支持 JAR / 目录 / JImage / APK / DEX）
+# 构建 .jidx 索引（支持 JAR / 目录 / JImage / APK / DEX，可用 --add 增量追加新依赖）
 jprism index app.jar libs/ -o app.jidx [-j 8] [--json]
+jprism index --add extra-dep.jar -o app.jidx
 
 # 查看索引统计与符号检索
 jprism nav -i app.jidx stats
@@ -147,9 +148,10 @@ jprism nav -i app.jidx hierarchy javax.servlet.http.HttpServlet --down
 jprism nav -i app.jidx refs "@RequestMapping"
 jprism nav -i app.jidx refs "com.example.Config#secretKey"
 
-# 直接从索引关联的归档按需反编译单个类或单个方法
+# 直接从索引关联的归档按需反编译单类、单方法或方法名通配符
 jprism nav -i app.jidx show "com.example.AuthFilter"
 jprism nav -i app.jidx show "com.example.AuthFilter#doFilter"
+jprism nav -i app.jidx show "org.apache.cxf.jaxrs.utils.JAXRSUtils#*Path*"
 ```
 
 > 提示：可通过环境变量 `export JPRISM_INDEX=app.jidx` 省略每次命令中的 `-i app.jidx`。所有 `nav` 子命令均支持 `--json` 输出，便于脚本和 Agent 工作流集成。

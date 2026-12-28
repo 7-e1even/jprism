@@ -494,8 +494,12 @@ pub fn detect_natural_loops(
     let n = blocks.len();
     let mut loops: BTreeMap<BlockId, NaturalLoop> = BTreeMap::new();
 
+    let idom_ex = compute_dominators(blocks, entry, true);
+
     // Check DFS back-edges for reducibility: if an edge (u -> v) goes to a DFS ancestor
     // and v does NOT dominate u, the CFG is irreducible.
+    // For blocks only reachable via exception edges (e.g. loops inside `catch` handlers),
+    // `idom[u]` is `None`, so check domination against `idom_ex` instead.
     let mut state = vec![0u8; n]; // 0 = unvisited, 1 = on stack, 2 = done
     let mut reducible = true;
     let mut dfs = Vec::new();
@@ -526,8 +530,17 @@ pub fn detect_natural_loops(
                         dfs.push((v, 0));
                     }
                     1 => {
-                        if !dominates(idom, v, u) {
-                            reducible = false;
+                        let dom_table = if idom[u.index()].is_some() {
+                            Some(idom)
+                        } else if idom_ex[u.index()].is_some() {
+                            Some(idom_ex.as_slice())
+                        } else {
+                            None
+                        };
+                        if let Some(dt) = dom_table {
+                            if !dominates(dt, v, u) {
+                                reducible = false;
+                            }
                         }
                     }
                     _ => {}
@@ -540,7 +553,6 @@ pub fn detect_natural_loops(
 
     // Collect natural loops for every back-edge (u -> header) where header dominates u
     // (including loops whose back-edge passes through a `catch` handler via `ex_preds`!).
-    let idom_ex = compute_dominators(blocks, entry, true);
     for bb in blocks {
         let dom_table = if idom[bb.id.index()].is_some() {
             idom

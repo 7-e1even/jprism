@@ -1,5 +1,6 @@
 //! CLI implementation for `jprism index` and `jprism nav` subcommands.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -155,9 +156,9 @@ pub enum NavCmd {
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
     },
-    /// On-demand decompile one or more classes (`com.foo.Bar`) or methods (`com.foo.Bar#baz` — shows all overloads, or `com.foo.Bar#baz(String)`) directly from the indexed archive
+    /// On-demand decompile one or more classes (`com.foo.Bar`) or methods (`com.foo.Bar#baz`, `com.foo.Bar#*Path*`, `com.foo.Bar#baz(String)`) directly from the indexed archive
     Show {
-        /// One or more classes (`com.foo.Bar`) or methods (`com.foo.Bar#baz`, `com.foo.Bar#baz(String)`, `com.foo.Bar#static`)
+        /// One or more classes (`com.foo.Bar`) or methods (`com.foo.Bar#baz`, `com.foo.Bar#*Path*`, `com.foo.Bar#baz(String)`, `com.foo.Bar#static`)
         #[arg(required = true)]
         targets: Vec<String>,
     },
@@ -216,6 +217,7 @@ struct ShowJson {
 pub fn cmd_index(
     paths: &[PathBuf],
     output: &Path,
+    add: bool,
     recurse_nested: bool,
     target_release: Option<u16>,
     module_filter: Option<String>,
@@ -230,11 +232,37 @@ pub fn cmd_index(
         jobs: jobs.unwrap_or(0),
     };
 
+    let mut effective_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    if add && output.exists() {
+        let existing = Index::load_from_file(output)?;
+        for src in &existing.sources {
+            let p = PathBuf::from(existing.str(src.path));
+            if !p.exists() {
+                eprintln!(
+                    "warning: skipping missing previously indexed source: {}",
+                    p.display()
+                );
+                continue;
+            }
+            let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen_paths.insert(key) {
+                effective_paths.push(p);
+            }
+        }
+    }
+    for p in paths {
+        let key = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if seen_paths.insert(key) {
+            effective_paths.push(p.clone());
+        }
+    }
+
     let mut builder = IndexBuilder::new();
     let mut standard_paths = Vec::new();
     let mut android_paths = Vec::new();
 
-    for p in paths {
+    for p in &effective_paths {
         if !p.is_dir() {
             if let Ok(kind) = detect_path(p) {
                 if kind.is_android_dex_container() {
@@ -277,7 +305,7 @@ pub fn cmd_index(
             parse_errors: report.parse_errors.len(),
             stats,
         };
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        outln!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
 
@@ -361,7 +389,7 @@ pub fn cmd_nav(
             limit,
         } => cmd_nav_hierarchy(&index, &class, up, down, depth, limit, as_json),
         NavCmd::Refs { target, limit } => cmd_nav_refs(&index, &target, limit, as_json),
-        NavCmd::Show { targets } => cmd_nav_show(&index, &targets, as_json),
+        NavCmd::Show { targets } => cmd_nav_show(&index, &idx_path, &targets, as_json),
     }
 }
 
@@ -378,7 +406,7 @@ fn emit_ambiguous(
             total: candidates.len(),
             candidates: candidates[..show_n].to_vec(),
         };
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        outln!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
     eprintln!(
@@ -416,40 +444,40 @@ fn cmd_nav_stats(
             stats,
             sources,
         };
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        outln!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
 
-    println!("index:         {}", idx_path.display());
-    println!("sources:       {}", stats.sources);
-    println!(
+    outln!("index:         {}", idx_path.display());
+    outln!("sources:       {}", stats.sources);
+    outln!(
         "classes:       {} defined / {} total ({} instantiated)",
         stats.defined_classes, stats.total_classes, stats.instantiated_classes
     );
-    println!(
+    outln!(
         "methods:       {} defined / {} total",
         stats.defined_methods, stats.total_methods
     );
-    println!(
+    outln!(
         "fields:        {} defined / {} total",
         stats.defined_fields, stats.total_fields
     );
-    println!("call_edges:    {}", stats.call_edges);
-    println!("field_refs:    {}", stats.field_ref_edges);
-    println!("annotations:   {}", stats.annotation_usages);
-    println!("type_refs:     {}", stats.type_ref_edges);
-    println!(
+    outln!("call_edges:    {}", stats.call_edges);
+    outln!("field_refs:    {}", stats.field_ref_edges);
+    outln!("annotations:   {}", stats.annotation_usages);
+    outln!("type_refs:     {}", stats.type_ref_edges);
+    outln!(
         "string_pool:   {} strings ({:.2} MB)",
         stats.strings,
         stats.string_bytes as f64 / (1024.0 * 1024.0)
     );
     if !index.sources.is_empty() {
-        println!("\nsources ({}):", index.sources.len());
+        outln!("\nsources ({}):", index.sources.len());
         for s in index.sources.iter().take(30) {
-            println!("  [{}] {}", s.kind.as_str(), index.str(s.path));
+            outln!("  [{}] {}", s.kind.as_str(), index.str(s.path));
         }
         if index.sources.len() > 30 {
-            println!("  ... (+{} more)", index.sources.len() - 30);
+            outln!("  ... (+{} more)", index.sources.len() - 30);
         }
     }
     Ok(())
@@ -465,14 +493,14 @@ fn cmd_nav_find(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let res = query_find(index, pattern, kind, defined_only, limit);
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&res)?);
+        outln!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
     if res.hits.is_empty() {
-        println!("no matches for '{}'", res.query);
+        outln!("no matches for '{}'", res.query);
         return Ok(());
     }
-    println!(
+    outln!(
         "matches for '{}' ({} shown / {} total):",
         res.query,
         res.hits.len(),
@@ -489,10 +517,10 @@ fn cmd_nav_find(
             .as_deref()
             .map(|s| format!("  [{s}]"))
             .unwrap_or_default();
-        println!("  [{:<10}] {}{}{}", h.kind, h.symbol, detail, src);
+        outln!("  [{:<10}] {}{}{}", h.kind, h.symbol, detail, src);
     }
     if res.truncated {
-        println!(
+        outln!(
             "  ... (+{} more; narrow pattern or pass --limit N)",
             res.total_matches - res.hits.len()
         );
@@ -522,7 +550,7 @@ fn cmd_nav_outline(
 
     let out = query_outline(index, cid, include_synthetic);
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        outln!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
@@ -538,12 +566,12 @@ fn cmd_nav_outline(
         header_tags.push("external");
     }
     if !header_tags.is_empty() {
-        println!("// {} ({})", out.class_name, header_tags.join(", "));
+        outln!("// {} ({})", out.class_name, header_tags.join(", "));
     }
     for ann in &out.annotations {
         match &ann.value {
-            Some(v) => println!("{}({v})", ann.name),
-            None => println!("{}", ann.name),
+            Some(v) => outln!("{}({v})", ann.name),
+            None => outln!("{}", ann.name),
         }
     }
     let mut decl = String::new();
@@ -571,23 +599,23 @@ fn cmd_nav_outline(
         decl.push_str(kw);
         decl.push_str(&out.interfaces.join(", "));
     }
-    println!("{decl} {{");
+    outln!("{decl} {{");
 
     for f in &out.fields {
         for ann in &f.annotations {
             match &ann.value {
-                Some(v) => println!("  {}({v})", ann.name),
-                None => println!("  {}", ann.name),
+                Some(v) => outln!("  {}({v})", ann.name),
+                None => outln!("  {}", ann.name),
             }
         }
         if f.flags.is_empty() {
-            println!("  {} {};", f.field_type, f.name);
+            outln!("  {} {};", f.field_type, f.name);
         } else {
-            println!("  {} {} {};", f.flags, f.field_type, f.name);
+            outln!("  {} {} {};", f.flags, f.field_type, f.name);
         }
     }
     if !out.fields.is_empty() && !out.methods.is_empty() {
-        println!();
+        outln!();
     }
     let simple_cls = out
         .class_name
@@ -597,8 +625,8 @@ fn cmd_nav_outline(
     for m in &out.methods {
         for ann in &m.annotations {
             match &ann.value {
-                Some(v) => println!("  {}({v})", ann.name),
-                None => println!("  {}", ann.name),
+                Some(v) => outln!("  {}({v})", ann.name),
+                None => outln!("  {}", ann.name),
             }
         }
         let size = if m.code_bytes > 0 {
@@ -607,23 +635,23 @@ fn cmd_nav_outline(
             String::new()
         };
         if m.name == "<clinit>" {
-            println!("  static {{ ... }}{size}");
+            outln!("  static {{ ... }}{size}");
         } else if m.name == "<init>" {
             if m.flags.is_empty() {
-                println!("  {simple_cls}{};{size}", m.params);
+                outln!("  {simple_cls}{};{size}", m.params);
             } else {
-                println!("  {} {simple_cls}{};{size}", m.flags, m.params);
+                outln!("  {} {simple_cls}{};{size}", m.flags, m.params);
             }
         } else if m.flags.is_empty() {
-            println!("  {} {}{};{}", m.return_type, m.name, m.params, size);
+            outln!("  {} {}{};{}", m.return_type, m.name, m.params, size);
         } else {
-            println!(
+            outln!(
                 "  {} {} {}{};{}",
                 m.flags, m.return_type, m.name, m.params, size
             );
         }
     }
-    println!("}}");
+    outln!("}}");
     Ok(())
 }
 
@@ -657,7 +685,7 @@ fn cmd_nav_calls(
     };
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&res)?);
+        outln!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
 
@@ -668,7 +696,7 @@ fn cmd_nav_calls(
         DispatchMode::Strict => "strict",
     };
     if res.targets.len() == 1 {
-        println!(
+        outln!(
             "{label} of {} (mode={mode_str}, depth={}, {} shown / {} total):",
             res.targets[0],
             res.depth,
@@ -676,8 +704,8 @@ fn cmd_nav_calls(
             res.total_found
         );
     } else {
-        println!(
-            "{label} of {} overloads of '{}' (mode={mode_str}, depth={}, {} shown / {} total):",
+        outln!(
+            "{label} of {} target method(s) matching '{}' (mode={mode_str}, depth={}, {} shown / {} total):",
             res.targets.len(),
             method_query,
             res.depth,
@@ -687,7 +715,7 @@ fn cmd_nav_calls(
     }
 
     if res.hits.is_empty() {
-        println!("  (none)");
+        outln!("  (none)");
     } else {
         for h in &res.hits {
             let poly = if h.polymorphic { "+poly" } else { "" };
@@ -706,7 +734,7 @@ fn cmd_nav_calls(
                 .as_deref()
                 .map(|v| format!("  via {v}"))
                 .unwrap_or_default();
-            println!(
+            outln!(
                 "  {dtag}[{}{poly}] {}{}{}",
                 h.kind.as_str(),
                 h.method,
@@ -716,13 +744,13 @@ fn cmd_nav_calls(
         }
     }
     if res.truncated {
-        println!(
+        outln!(
             "  ... (+{} more; narrow or pass --limit N)",
             res.total_found - res.hits.len()
         );
     }
     if res.filtered_uninstantiated > 0 {
-        println!(
+        outln!(
             "  note: rta filtered {} uninstantiated subtype(s); use --mode cha to include all",
             res.filtered_uninstantiated
         );
@@ -790,7 +818,7 @@ fn cmd_nav_path(
 
     let res = query_paths(index, &sources, &sinks, mode, max_depth, max_paths);
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&res)?);
+        outln!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
 
@@ -801,23 +829,23 @@ fn cmd_nav_path(
     };
 
     if res.paths.is_empty() {
-        println!(
+        outln!(
             "no call path found from '{}' to '{}' (mode={mode_str}, max_depth={}, explored {} nodes)",
             from, to, res.max_depth, res.nodes_explored
         );
         if mode == DispatchMode::Rta {
-            println!("  tip: retry with --mode cha (includes DI/reflection-instantiated classes) or larger --max-depth");
+            outln!("  tip: retry with --mode cha (includes DI/reflection-instantiated classes) or larger --max-depth");
         }
         return Ok(());
     }
 
-    println!(
+    outln!(
         "found {} call path(s) (mode={mode_str}, explored {} nodes):",
         res.paths.len(),
         res.nodes_explored
     );
     for (idx, p) in res.paths.iter().enumerate() {
-        println!("\npath #{} ({} hop(s)):", idx + 1, p.hops);
+        outln!("\npath #{} ({} hop(s)):", idx + 1, p.hops);
         for (si, step) in p.steps.iter().enumerate() {
             let src = step
                 .source
@@ -825,19 +853,19 @@ fn cmd_nav_path(
                 .map(|s| format!("  [{s}]"))
                 .unwrap_or_default();
             if si == 0 {
-                println!("  {si}. {}{}", step.method, src);
+                outln!("  {si}. {}{}", step.method, src);
             } else {
                 let kind = step
                     .edge_kind
                     .map(|k| k.as_str())
                     .unwrap_or("call");
                 let poly = if step.polymorphic { "+poly" } else { "" };
-                println!("  {si}. --[{kind}{poly}]--> {}{}", step.method, src);
+                outln!("  {si}. --[{kind}{poly}]--> {}{}", step.method, src);
             }
         }
     }
     if res.filtered_uninstantiated > 0 {
-        println!(
+        outln!(
             "\nnote: rta filtered {} uninstantiated subtype edge(s); use --mode cha for full CHA",
             res.filtered_uninstantiated
         );
@@ -872,7 +900,7 @@ fn cmd_nav_hierarchy(
     let include_down = !up_only;
     let res = query_hierarchy(index, cid, include_up, include_down, depth, limit);
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&res)?);
+        outln!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
 
@@ -898,28 +926,28 @@ fn cmd_nav_hierarchy(
         .as_deref()
         .map(|s| format!("  ({s})"))
         .unwrap_or_default();
-    println!("{}{}{}", res.target, tag_str, src_str);
+    outln!("{}{}{}", res.target, tag_str, src_str);
 
     if include_up {
-        println!("\nsupertypes ({}):", res.supertypes.len());
+        outln!("\nsupertypes ({}):", res.supertypes.len());
         if res.supertypes.is_empty() {
-            println!("  (none)");
+            outln!("  (none)");
         } else {
             for n in &res.supertypes {
                 let indent = "  ".repeat(n.depth);
-                println!("{indent}^ [{}] {}", n.relation, n.class_name);
+                outln!("{indent}^ [{}] {}", n.relation, n.class_name);
             }
         }
     }
 
     if include_down {
-        println!(
+        outln!(
             "\nsubtypes / implementors ({} shown / {} total):",
             res.subtypes.len(),
             res.total_subtypes
         );
         if res.subtypes.is_empty() {
-            println!("  (none)");
+            outln!("  (none)");
         } else {
             for n in &res.subtypes {
                 let indent = "  ".repeat(n.depth);
@@ -942,14 +970,14 @@ fn cmd_nav_hierarchy(
                     .as_deref()
                     .map(|s| format!("  ({s})"))
                     .unwrap_or_default();
-                println!(
+                outln!(
                     "{indent}v [{}] {}{}{}",
                     n.relation, n.class_name, ntag_str, nsrc
                 );
             }
         }
         if res.subtypes_truncated {
-            println!(
+            outln!(
                 "  ... (+{} more; pass --limit N)",
                 res.total_subtypes - res.subtypes.len()
             );
@@ -1042,11 +1070,11 @@ fn cmd_nav_refs(
     };
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&res)?);
+        outln!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
 
-    println!(
+    outln!(
         "references to {} [{}] ({} shown / {} total):",
         res.target,
         res.target_kind,
@@ -1054,7 +1082,7 @@ fn cmd_nav_refs(
         res.total_refs
     );
     if res.hits.is_empty() {
-        println!("  (none)");
+        outln!("  (none)");
     } else {
         for h in &res.hits {
             let detail = h
@@ -1067,11 +1095,11 @@ fn cmd_nav_refs(
                 .as_deref()
                 .map(|s| format!("  [{s}]"))
                 .unwrap_or_default();
-            println!("  [{:<10}] {}{}{}", h.kind, h.site, detail, src);
+            outln!("  [{:<10}] {}{}{}", h.kind, h.site, detail, src);
         }
     }
     if res.truncated {
-        println!(
+        outln!(
             "  ... (+{} more; pass --limit N)",
             res.total_refs - res.hits.len()
         );
@@ -1081,17 +1109,19 @@ fn cmd_nav_refs(
 
 struct RenderedShow {
     payload: ShowJson,
-    overload_count: usize,
+    selected_count: usize,
+    distinct_method_names: usize,
 }
 
 fn decompile_one_show_target(
     index: &Index,
+    idx_path: &Path,
     target: &str,
     as_json: bool,
 ) -> Result<Option<RenderedShow>, Box<dyn std::error::Error>> {
     let trimmed = target.trim();
 
-    // Determine whether target is a class or a method (`Class#method` or `Class.method(params)`).
+    // Determine whether target is a class or a method (`Class#method`, `Class#*glob*`, or `Class.method(params)`).
     let (cid, selected_methods): (ClassId, Vec<MethodId>) =
         if trimmed.contains('#') || trimmed.contains('(') {
             match resolve_method(index, trimmed) {
@@ -1137,12 +1167,18 @@ fn decompile_one_show_target(
         };
 
     let rec = index.class(cid);
-    let (main_bytes, inner_bytes) = if rec.is_defined()
-        && rec.source_id.is_valid()
-        && matches!(
-            index.source(rec.source_id).kind,
-            SourceKind::Apk | SourceKind::Aab | SourceKind::Apks | SourceKind::Dex
-        ) {
+    if !rec.is_defined() || !rec.source_id.is_valid() || !rec.entry_path.is_valid() {
+        return Err(format!(
+            "class '{}' is external (not defined in indexed archives; add its JAR/dir via `jprism index --add <jar-or-dir> -o {}`)",
+            format_java_class(index.class_name(cid)),
+            idx_path.display()
+        )
+        .into());
+    }
+    let (main_bytes, inner_bytes) = if matches!(
+        index.source(rec.source_id).kind,
+        SourceKind::Apk | SourceKind::Aab | SourceKind::Apks | SourceKind::Dex
+    ) {
         let src_path = Path::new(index.str(index.source(rec.source_id).path));
         let main_entry = index.str(rec.entry_path);
         let main_name = index.class_name(cid);
@@ -1197,7 +1233,8 @@ fn decompile_one_show_target(
                 code,
                 stub_methods: Vec::new(),
             },
-            overload_count: 0,
+            selected_count: 0,
+            distinct_method_names: 0,
         }))
     } else {
         let pairs: Vec<(String, String)> = selected_methods
@@ -1208,6 +1245,10 @@ fn decompile_one_show_target(
                     index.method_desc(mid).to_owned(),
                 )
             })
+            .collect();
+        let distinct_method_names: HashSet<&str> = selected_methods
+            .iter()
+            .map(|&mid| index.method_name(mid))
             .collect();
         let res = decompile_methods_with_inners(&main_cf, &inner_refs, &pairs, &opts)?;
         let method_names: Vec<String> = selected_methods
@@ -1223,62 +1264,70 @@ fn decompile_one_show_target(
                 code: res.source,
                 stub_methods: res.stub_methods,
             },
-            overload_count: selected_methods.len(),
+            selected_count: selected_methods.len(),
+            distinct_method_names: distinct_method_names.len(),
         }))
     }
 }
 
 fn cmd_nav_show(
     index: &Index,
+    idx_path: &Path,
     targets: &[String],
     as_json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if targets.len() == 1 {
-        let Some(rendered) = decompile_one_show_target(index, &targets[0], as_json)? else {
+        let Some(rendered) = decompile_one_show_target(index, idx_path, &targets[0], as_json)?
+        else {
             return Ok(());
         };
         if as_json {
-            println!("{}", serde_json::to_string_pretty(&rendered.payload)?);
+            outln!("{}", serde_json::to_string_pretty(&rendered.payload)?);
             return Ok(());
         }
-        print_rendered_show(&rendered);
+        print_rendered_show(&rendered)?;
         return Ok(());
     }
 
     let mut payloads = Vec::with_capacity(targets.len());
     for (idx, target) in targets.iter().enumerate() {
-        let Some(rendered) = decompile_one_show_target(index, target, as_json)? else {
+        let Some(rendered) = decompile_one_show_target(index, idx_path, target, as_json)? else {
             return Ok(());
         };
         if as_json {
             payloads.push(rendered.payload);
         } else {
             if idx > 0 {
-                println!();
+                outln!();
             }
-            print_rendered_show(&rendered);
+            print_rendered_show(&rendered)?;
         }
     }
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&payloads)?);
+        outln!("{}", serde_json::to_string_pretty(&payloads)?);
     }
     Ok(())
 }
 
-fn print_rendered_show(rendered: &RenderedShow) {
+fn print_rendered_show(rendered: &RenderedShow) -> Result<(), Box<dyn std::error::Error>> {
     let from_str = rendered
         .payload
         .source
         .as_deref()
         .map(|s| format!(" (from {s})"))
         .unwrap_or_default();
-    let overload_str = if rendered.overload_count > 1 {
-        format!(" ({} overloads)", rendered.overload_count)
+    let count_str = if rendered.selected_count > 1 {
+        if rendered.distinct_method_names <= 1 {
+            format!(" ({} overloads)", rendered.selected_count)
+        } else {
+            format!(" ({} methods)", rendered.selected_count)
+        }
     } else {
         String::new()
     };
     if !from_str.is_empty() || !rendered.payload.methods.is_empty() {
-        println!("// {}{from_str}{overload_str}", rendered.payload.class_name);
+        outln!("// {}{from_str}{count_str}", rendered.payload.class_name);
     }
-    print!("{}", rendered.payload.code);
+    out!("{}", rendered.payload.code);
+    Ok(())
 }

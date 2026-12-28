@@ -2865,7 +2865,7 @@ fn promote_locals_to_ssa(
     }
 
     let mut visited_vals = vec![false; ir.values.len()];
-    let mut replacements: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut replacements: HashMap<ValueId, ValueId> = HashMap::new();
 
     rename_block(
         ir,
@@ -2880,10 +2880,7 @@ fn promote_locals_to_ssa(
 
     // Apply all LoadSlot -> reaching ValueId replacements in one clean pass!
     if !replacements.is_empty() {
-        let mut map: HashMap<ValueId, ValueId> = HashMap::with_capacity(replacements.len());
-        for (old, new) in replacements {
-            map.insert(old, new);
-        }
+        let map = replacements;
         let resolve = |mut v: ValueId, map: &HashMap<ValueId, ValueId>| -> ValueId {
             let mut guard = 0;
             while let Some(&next) = map.get(&v) {
@@ -2912,7 +2909,7 @@ fn resolve_load_slots_in_expr(
     v: ValueId,
     stacks: &HashMap<u16, Vec<ValueId>>,
     visited: &mut [bool],
-    replacements: &mut Vec<(ValueId, ValueId)>,
+    replacements: &mut HashMap<ValueId, ValueId>,
 ) {
     if visited[v.index()] {
         return;
@@ -2921,7 +2918,7 @@ fn resolve_load_slots_in_expr(
     match &ir.val(v).op {
         ValueOp::LoadSlot { slot } => {
             if let Some(def) = stacks.get(slot).and_then(|st| st.last().copied()) {
-                replacements.push((v, def));
+                replacements.insert(v, def);
             }
         }
         ValueOp::Phi { .. } => {}
@@ -2941,7 +2938,7 @@ fn rename_block(
     block_load_events: &[Vec<(usize, ValueId, u16)>],
     stacks: &mut HashMap<u16, Vec<ValueId>>,
     visited_vals: &mut [bool],
-    replacements: &mut Vec<(ValueId, ValueId)>,
+    replacements: &mut HashMap<ValueId, ValueId>,
 ) {
     let mut pushed_slots: Vec<u16> = Vec::new();
 
@@ -2976,7 +2973,7 @@ fn rename_block(
             if !visited_vals[lv.index()] {
                 visited_vals[lv.index()] = true;
                 if let Some(def) = stacks.get(&lslot).and_then(|st| st.last().copied()) {
-                    replacements.push((lv, def));
+                    replacements.insert(lv, def);
                 }
             }
             ev_cursor += 1;
@@ -3007,11 +3004,14 @@ fn rename_block(
             }
             Stmt::StoreSlot { slot, value } => {
                 resolve_load_slots_in_expr(ir, value, stacks, visited_vals, replacements);
-                // If `value` itself was a `LoadSlot`, resolve it before pushing!
+                // If `value` itself was a `LoadSlot`, prefer its exact-position pre-store
+                // resolution recorded in `replacements` (e.g. `int row = i++;`, where `iload i`
+                // occurred BEFORE `iinc i, 1` and `istore row` occurred AFTER!).
                 let resolved_val = if let ValueOp::LoadSlot { slot: src_slot } = ir.val(value).op {
-                    stacks
-                        .get(&src_slot)
-                        .and_then(|st| st.last().copied())
+                    replacements
+                        .get(&value)
+                        .copied()
+                        .or_else(|| stacks.get(&src_slot).and_then(|st| st.last().copied()))
                         .unwrap_or(value)
                 } else {
                     value
@@ -3055,7 +3055,7 @@ fn rename_block(
         if !visited_vals[lv.index()] {
             visited_vals[lv.index()] = true;
             if let Some(def) = stacks.get(&lslot).and_then(|st| st.last().copied()) {
-                replacements.push((lv, def));
+                replacements.insert(lv, def);
             }
         }
         ev_cursor += 1;

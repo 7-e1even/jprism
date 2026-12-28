@@ -126,8 +126,9 @@ jprism dex2jar app.apk -o app.jar [--strict]
 Build a compact binary `.jidx` index once, then query call graphs, shortest paths, class hierarchies, references, and decompile individual methods on demand without unpacking every JAR to disk:
 
 ```bash
-# Build a .jidx index from JARs, directories, JImage, or APK/DEX
+# Build a .jidx index from JARs, directories, JImage, or APK/DEX (or incrementally add with --add)
 jprism index app.jar libs/ -o app.jidx [-j 8] [--json]
+jprism index --add extra-dep.jar -o app.jidx
 
 # Inspect index summary & symbol search
 jprism nav -i app.jidx stats
@@ -147,9 +148,10 @@ jprism nav -i app.jidx hierarchy javax.servlet.http.HttpServlet --down
 jprism nav -i app.jidx refs "@RequestMapping"
 jprism nav -i app.jidx refs "com.example.Config#secretKey"
 
-# On-demand decompilation of a single class or single method directly from the indexed archive
+# On-demand decompilation of a class, method, or method wildcard directly from the indexed archive
 jprism nav -i app.jidx show "com.example.AuthFilter"
 jprism nav -i app.jidx show "com.example.AuthFilter#doFilter"
+jprism nav -i app.jidx show "org.apache.cxf.jaxrs.utils.JAXRSUtils#*Path*"
 ```
 
 > Tip: Set `export JPRISM_INDEX=app.jidx` to omit `-i app.jidx` on every `jprism nav` invocation. All `nav` commands also support `--json` for scripting and AI-agent workflows.

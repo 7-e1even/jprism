@@ -1004,3 +1004,175 @@ public class AccessConfig {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn cli_index_add_method_glob_and_broken_pipe_clean_exit() {
+    let work = temp_dir("index_add_glob_pipe");
+    let lib_a_sources = vec![(
+        "com/demo/DepUtil.java",
+        r#"
+package com.demo;
+public class DepUtil {
+    public static String getPathInfo(String raw) { return "info:" + raw; }
+    public static String getPathSegments(String raw, boolean decode) { return decode ? raw.trim() : raw; }
+    public static String normalizeHeader(String h) { return h.toLowerCase(); }
+}
+"#,
+    )];
+    let jar_a = compile_to_jar(&work.join("a"), &lib_a_sources, "dep-util.jar");
+
+    // Compile jar_b against jar_a so DepUtil is an external reference when only jar_b is indexed!
+    let b_work = work.join("b");
+    let b_src = b_work.join("src");
+    let b_cls = b_work.join("cls");
+    fs::create_dir_all(b_src.join("com/demo")).unwrap();
+    fs::create_dir_all(&b_cls).unwrap();
+    fs::write(
+        b_src.join("com/demo/AppEntry.java"),
+        r#"
+package com.demo;
+public class AppEntry {
+    public String dispatch(String uri) {
+        return DepUtil.getPathInfo(DepUtil.getPathSegments(uri, true));
+    }
+}
+"#,
+    )
+    .unwrap();
+    let st = Command::new("javac")
+        .args(["-g", "-cp"])
+        .arg(&jar_a)
+        .args(["-d"])
+        .arg(&b_cls)
+        .arg(b_src.join("com/demo/AppEntry.java"))
+        .status()
+        .unwrap();
+    assert!(st.success(), "javac AppEntry failed");
+
+    let jar_b = b_work.join("app-entry.jar");
+    let st = Command::new("jar")
+        .arg("cf")
+        .arg(&jar_b)
+        .arg("-C")
+        .arg(&b_cls)
+        .arg(".")
+        .status()
+        .unwrap();
+    assert!(st.success(), "jar app-entry failed");
+
+    let bin = env!("CARGO_BIN_EXE_jprism");
+    let idx_path = work.join("incremental.jidx");
+
+    // 1. Index only jar_b via `--add` (creating new .jidx): `DepUtil` is external with `--add` hint!
+    let idx1 = Command::new(bin)
+        .args(["index", "--add"])
+        .arg(&jar_b)
+        .args(["-o"])
+        .arg(&idx_path)
+        .output()
+        .unwrap();
+    assert!(
+        idx1.status.success(),
+        "initial index --add failed: {}",
+        String::from_utf8_lossy(&idx1.stderr)
+    );
+
+    let ext_show = Command::new(bin)
+        .args(["nav", "-i"])
+        .arg(&idx_path)
+        .args(["show", "com.demo.DepUtil"])
+        .output()
+        .unwrap();
+    assert!(!ext_show.status.success());
+    let ext_err = String::from_utf8_lossy(&ext_show.stderr);
+    assert!(
+        ext_err.contains("is external") && ext_err.contains("jprism index --add"),
+        "expected actionable --add hint on external class:\n{ext_err}"
+    );
+
+    // 2. Incrementally `--add` jar_a into the same .jidx: both jars + cross-JAR callers work!
+    let idx2 = Command::new(bin)
+        .args(["index", "--add"])
+        .arg(&jar_a)
+        .args(["-o"])
+        .arg(&idx_path)
+        .output()
+        .unwrap();
+    assert!(
+        idx2.status.success(),
+        "second index --add failed: {}",
+        String::from_utf8_lossy(&idx2.stderr)
+    );
+
+    // 3. Method wildcard glob in `nav show`: `DepUtil#*Path*` matches both Path methods, omits normalizeHeader!
+    let glob_show = Command::new(bin)
+        .args(["nav", "-i"])
+        .arg(&idx_path)
+        .args(["show", "com.demo.DepUtil#*Path*"])
+        .output()
+        .unwrap();
+    assert!(
+        glob_show.status.success(),
+        "glob nav show failed: {}",
+        String::from_utf8_lossy(&glob_show.stderr)
+    );
+    let glob_out = String::from_utf8_lossy(&glob_show.stdout);
+    assert!(
+        glob_out.contains("(2 methods)")
+            && glob_out.contains("getPathInfo(")
+            && glob_out.contains("getPathSegments(")
+            && !glob_out.contains("normalizeHeader("),
+        "unexpected glob show output:\n{glob_out}"
+    );
+
+    // Cross-JAR caller edge from jar_b -> jar_a works in the unified index!
+    let callers = Command::new(bin)
+        .args(["nav", "-i"])
+        .arg(&idx_path)
+        .args(["callers", "com.demo.DepUtil#*Path*"])
+        .output()
+        .unwrap();
+    assert!(callers.status.success());
+    let callers_out = String::from_utf8_lossy(&callers.stdout);
+    assert!(
+        callers_out.contains("com.demo.AppEntry#dispatch"),
+        "expected cross-JAR caller after index --add:\n{callers_out}"
+    );
+
+    // 4. Broken pipe test: close stdout early while streaming large output -> exit 0, zero panic!
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut cmd = Command::new(bin);
+    cmd.args(["nav", "-i"]).arg(&idx_path).arg("show");
+    for _ in 0..300 {
+        cmd.arg("com.demo.DepUtil");
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut first_byte = [0u8; 1];
+    stdout.read_exact(&mut first_byte).unwrap();
+    drop(stdout); // closes read end of pipe -> child hits BrokenPipe on subsequent writes
+
+    let mut stderr_str = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr_str)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "expected clean exit 0 on broken pipe, got {status:?}, stderr:\n{stderr_str}"
+    );
+    assert!(
+        stderr_str.trim().is_empty(),
+        "expected no panic/error on stderr after broken pipe, got:\n{stderr_str}"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+}
