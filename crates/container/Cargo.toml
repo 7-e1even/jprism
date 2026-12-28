@@ -3,7 +3,7 @@ name = "jprism-container"
 description = "Streaming container walker for Java/Android archives (JAR/WAR/EAR/JMOD/JImage/APK/DEX)"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 
 [dependencies]

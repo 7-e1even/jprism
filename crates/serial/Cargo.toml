@@ -3,7 +3,7 @@ name = "jprism-serial"
 description = "Byte-faithful Java ObjectStream serialization decoder, encoder, and JSON converter"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 
 [dependencies]

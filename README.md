@@ -5,7 +5,7 @@
   <p>
     <a href="https://github.com/7-e1even/jprism/actions/workflows/ci.yml"><img src="https://github.com/7-e1even/jprism/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/7-e1even/jprism/releases"><img src="https://img.shields.io/github/v/release/7-e1even/jprism" alt="Release" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-red.svg" alt="License: MITNC-1.1" /></a>
   </p>
   <p>English | <a href="README_CN.md">中文文档</a></p>
 </div>
@@ -195,4 +195,4 @@ The test suite includes:
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT + No Capture License (`MITNC-1.1`)](LICENSE) (`LicenseRef-MITNC-1.1`, source-available) — see [LICENSE](LICENSE).

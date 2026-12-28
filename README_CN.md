@@ -5,7 +5,7 @@
   <p>
     <a href="https://github.com/7-e1even/jprism/actions/workflows/ci.yml"><img src="https://github.com/7-e1even/jprism/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/7-e1even/jprism/releases"><img src="https://img.shields.io/github/v/release/7-e1even/jprism" alt="Release" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-red.svg" alt="License: MITNC-1.1" /></a>
   </p>
   <p><a href="README.md">English</a> | 中文文档</p>
 </div>
@@ -193,6 +193,6 @@ cargo test --workspace
 - **Bytecode Index & Navigation Oracle**（`crates/cli/tests/index_nav_oracle.rs`）：覆盖 `.jidx` 编解码往返、RTA/CHA/strict 多态分发、Lambda/方法引用调用边、最短路径检索、继承/引用查询及按需单方法反编译。
 - **ClassFile & ObjectStream Oracle**（`crates/cli/tests/jdk_oracle.rs`）：覆盖 `.class` 解析（含 `Record`/`PermittedSubclasses`）、嵌套 WAR 遍历与 `ObjectStream` 字节级往返及修改测试。
 
-## 开源协议
+## 许可协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT + No Capture License（`MITNC-1.1`）](LICENSE)（`LicenseRef-MITNC-1.1`，Source-Available）发布，详情见 [LICENSE](LICENSE)。

@@ -3,7 +3,7 @@ name = "jprism-classfile"
 description = "Zero-copy pure-Rust JVM .class file parser (Java 1.1–27)"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 
 [dependencies]

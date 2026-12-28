@@ -3,7 +3,7 @@ name = "jprism-index"
 description = "Compact binary bytecode structural navigation and call-graph index (.jidx)"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 
 [dependencies]

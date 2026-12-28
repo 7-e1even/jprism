@@ -3,7 +3,7 @@ name = "jprism-decompiler"
 description = "Pure-Rust JVM bytecode decompiler with Arena SSA IR, CFG structuring, and syntax sugar recovery"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 
 [dependencies]
