@@ -15,6 +15,12 @@ Before running commands, check whether `jprism` is on `PATH`:
 command -v jprism && jprism --version
 ```
 
+If already installed but older than `0.1.2` (e.g. missing `index --add` or `nav show` method wildcards), upgrade in place (SHA-256 verified):
+
+```bash
+jprism update
+```
+
 If missing, install the prebuilt binary (verifies SHA-256 against `checksums.txt`, installs to `~/.local/bin` by default):
 
 - **macOS / Linux**:
